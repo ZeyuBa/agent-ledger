@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# macOS
+.DS_Store
+
+# Ledger 演示数据（fixtures 生成输出与演示库不入库）
+fixtures/workspaces/
+fixtures/demo.db
+# E01：演示 LEDGER_HOME（可能含 config.json/api_key——绝不入库）
+fixtures/ledger_home/
+*.db-wal
+*.db-shm

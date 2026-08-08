@@ -1,0 +1,66 @@
+classDiagram
+    class SessionRecord {
+        +str tool
+        +str session_id
+        +str cwd
+        +str started_at
+        +str ended_at
+        +list[str] prompts
+        +list[str] files
+        +str raw_text
+        +str source_file
+        +str format
+    }
+
+    class CandidateSession {
+        +str tool
+        +str session_id
+        +Path cwd
+        +str started_at
+        +str ended_at
+        +list[str] intents
+        +int prompt_count
+        +int file_count
+        +str source_file
+        +bool exists
+        +bool is_noise
+        +str noise_reason
+        +bool already_imported
+        +bool workdir_registered
+    }
+
+    class SessionStore {
+        +upsert(conn, records) int
+        +import_candidates(conn, candidates) int
+        +list_all(conn, filters) list[dict]
+        +get_by_key(conn, tool, session_id) dict|None
+        +attach_dir_ids(conn) int
+        +backfill_file_sessions(conn) int
+        +remove(conn, session_ids) int
+    }
+
+    class SessionDiscoverer {
+        +discover_sessions(home, registered_cwds, imported_keys) list[CandidateSession]
+        +discover_workdirs(home, registered_paths) list[CandidateWorkdir]
+    }
+
+    class SessionClusterer {
+        +cluster_by_session(conn, cfg) int
+        +merge_sessions_cross(conn, cfg) int
+        +cluster_fallback(conn, cfg) int
+        +_create_task_for_session(conn, session_id, file_ids) int
+    }
+
+    class LinkService {
+        +link_sessions(conn, limit) int
+        +link_session_files(conn, session, files) int
+    }
+
+    SessionRecord <.. SessionDiscoverer : 解析
+    SessionDiscoverer --> CandidateSession : 构建
+    SessionStore ..> SessionRecord : 入库
+    SessionStore ..> CandidateSession : 入库
+    SessionClusterer ..> SessionStore : 读取
+    LinkService ..> SessionStore : 读取
+    SessionClusterer ..> files : 写 task_id
+    LinkService ..> files : 写 source_hint

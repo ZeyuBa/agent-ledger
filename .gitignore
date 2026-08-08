@@ -1,0 +1,32 @@
+# Ledger 演示数据（fixtures 生成输出与演示库不入库）
+# fixtures/ 位于项目根（与 ledger/ 平级）；ledger/.gitignore 已含同规则（相对 ledger/ 生效）
+fixtures/workspaces/*
+!fixtures/workspaces/.gitkeep
+fixtures/demo.db
+*.db-wal
+*.db-shm
+
+# E01：演示用 LEDGER_HOME（含 config.json，可能存 api_key——绝不入库）
+fixtures/ledger_home/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# macOS
+.DS_Store
+
+# WorkBuddy 工作区数据（memory/artifacts/截图——工具元数据，不入库）
+.workbuddy/

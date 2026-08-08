@@ -1,0 +1,91 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant CLI as CLI / Web
+    participant SC as Scanner
+    participant FP as Fingerprint
+    participant SM as SummarizerBase
+    participant LLM as LLMSummarizer(可选)
+    participant DB as SQLite(v2)
+    participant CL as Clusterer
+    participant SE as SearchService
+    participant AR as Archiver
+
+    U->>CLI: ledger scan [--full]
+    CLI->>SC: scan_all(conn, cfg)
+    loop 每个受管目录（深度<=max_depth, 跳过隐藏）
+        SC->>FP: compute(path) → Fingerprint(hash,size,mtime)
+        SC->>DB: 查旧指纹
+        alt 指纹未变
+            SC->>DB: 刷新 last_seen（增量命中）
+        else 新增/变更（或 --full）
+            alt 配置了 LLM 且指纹缓存未命中
+                SC->>SM: LLMSummarizer.summarize(path)
+                SM->>SM: 采样读取(UTF-8→gb18030→latin-1)
+                SM->>LLM: 一句话摘要+标签+数据来源
+                LLM-->>SM: SummaryResult(engine=llm)
+            else 规则摘要
+                SC->>SM: RuleSummarizer.summarize(path)
+                SM->>SM: CSV列名/JSON keys/XLSX sheet/脚本结构
+                SM-->>SC: SummaryResult(engine=rule)
+            end
+            SC->>SC: 标记 ai_likely / is_final（启发式）
+            SC->>DB: upsert files(content_hash, summary, ai_likely, ...)
+        end
+    end
+    SC->>CL: cluster_all(conn, ClusterConfig)
+    CL->>DB: 取未归类文件（task_id IS NULL）
+    CL->>CL: 全局排序 + 多信号打分(时间/命名/关键词/embedding)
+    alt 相似度 >= min_similarity（强信号）
+        CL->>DB: 新建任务 + 关联 files（可跨目录/跨会话）
+    else 弱信号
+        CL->>DB: 保持 task_id=NULL → 未归类
+    end
+    CLI-->>U: 扫描统计（新增/更新/未变/新建任务/未归类数）
+
+    U->>CLI: ledger find 抖音数据
+    CLI->>SE: search(q, semantic=False)
+    SE->>SE: 查询归一化（去填充词）
+    SE->>DB: LIKE 中文子串 + FTS5 英文/文件名
+    alt semantic=True 且已配置 embedding
+        SE->>DB: embeddings 表余弦 top-N 融合
+    end
+    SE-->>CLI: 结果（文件+摘要+标签+所属任务+归档态）
+    CLI-->>U: rich 表格 / Web 卡片
+
+    U->>CLI: ledger archive <task_id> --yes
+    CLI->>AR: archive_task(conn, task_id)
+    AR->>DB: 取任务文件清单
+    loop 每个文件
+        AR->>AR: 移动到 vault/task-<id>_<slug>/（保持相对结构）
+        AR->>AR: ShortcutMaker 原地快捷方式(.lnk/symlink/.url)
+        AR->>DB: 标记 archived=1, archived_to
+    end
+    AR->>DB: 标记任务 archived
+    CLI-->>U: 归档结果（移动/快捷方式/失败数）
+
+    Note over U,AR: 模拟夹具生成（真实 agent 方式）
+    actor Dev as 开发者 / 验收者
+    participant FG as fixtures.generate
+    participant CB as codebuddy CLI(子进程)
+    participant WS as 模拟 workdirs
+    participant GT as .ground_truth.json
+    participant LD as ledger 命令
+
+    Dev->>FG: python -m fixtures.generate --scenario all --rounds 2
+    loop 每个场景（task 目标）
+        loop 每轮任务（一个"会话"）
+            FG->>CB: codebuddy -p "<prompt>"（cwd=该轮 workdir, --add-dir 其他关联目录）
+            CB->>WS: 真实产出 4~5 个文件（CSV/XLSX/MD/JSON/脚本，命名无语义 output_v3.xlsx 等）
+            CB-->>FG: 会话结束（exit code）
+            FG->>WS: 记录该轮文件清单（中间产物/最终版标记）
+        end
+        Note over FG,WS: 同一任务目标可跨 2 个不同文件夹（模拟跨 workdir）<br/>不同任务目标放在不同文件夹
+    end
+    FG->>GT: 写入 ground_truth（任务目标 → 文件夹 → 文件清单，点文件名以 . 开头被扫描器跳过）
+    Dev->>LD: ledger add fixtures/workspaces/* & ledger scan
+    LD->>WS: 全量索引 + 规则摘要 + 聚类
+    Dev->>FG: python -m fixtures.verify
+    FG->>LD: 对已知关键词 ledger find（校验检索）
+    FG->>FG: 聚类结果 vs ground_truth → 纯度/召回/未归类率
+    FG-->>Dev: PASS/FAIL 报告（可在用户 Windows 机器复跑）

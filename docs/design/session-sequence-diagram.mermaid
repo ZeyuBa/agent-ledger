@@ -1,0 +1,37 @@
+sequenceDiagram
+    participant U as 用户
+    participant CLI as cli.py
+    participant D as discover.py
+    participant P as session_parser.py
+    participant S as SessionStore
+    participant DB as SQLite
+    participant L as LinkService
+    participant C as SessionClusterer
+
+    U->>CLI: ledger discover [--yes] [--workdir P] [--tool T]
+    CLI->>D: discover_sessions(home, registered_cwds, imported_keys)
+    D->>P: parse_all_tools(tools)
+    P-->>D: list[SessionRecord]
+    D-->>CLI: list[CandidateSession]（卡片）
+    CLI-->>U: 表格（# 工具 会话 时间 意图 目录 状态）
+    U->>CLI: 选择编号 / all / --yes
+    CLI->>S: import_candidates(conn, selected)
+    S->>DB: INSERT OR IGNORE sessions(...)
+    S-->>CLI: {imported, skipped}
+
+    U->>CLI: ledger link --yes
+    CLI->>L: link_sessions(conn)
+    L->>S: list_all(conn, status='imported')
+    S-->>L: sessions
+    loop 每个 session
+        L->>DB: SELECT files WHERE session_id=? OR path-in-cwd OR name-match
+        L->>DB: UPDATE files SET source_hint=merge(old, intents)
+    end
+    L-->>CLI: {files_updated}
+
+    U->>CLI: ledger scan
+    CLI->>C: cluster_by_session(conn, cfg) + cluster_fallback(conn, cfg)
+    C->>DB: SELECT files WHERE task_id IS NULL AND session_id IS NOT NULL
+    C-->>DB: 同 session 组内建 task（UPDATE files.task_id）
+    C-->>CLI: {tasks_created}
+    CLI-->>U: 面板统计
