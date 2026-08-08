@@ -11,6 +11,8 @@ session 模型重构（2026-08-09）T02：新增 `CandidateSession` + `discover_
 - 路径一律 `pathlib.Path` + `resolve()`；跨平台（macOS/Windows）
 - 复用 E03 的 detect_agent_tools / parse_agent_tool，不重复实现探测逻辑
 - discover 本身只读，不写数据库；写操作（sessions 入库 / add+scan）由 CLI/Web 确认触发
+- `is_registerable_cwd()` 是只读判定（目录存在 + 非噪声），供 CLI 在 session 入库时
+  自动登记受管目录（discover→scan 链路），不违反只读纪律
 """
 from __future__ import annotations
 
@@ -124,6 +126,34 @@ def _is_noise(path: Path, home: Path) -> tuple[bool, str]:
             continue
 
     return False, ""
+
+
+def is_registerable_cwd(cwd: Path | None, home: Path | None = None) -> tuple[bool, str]:
+    """cwd 是否可作为受管目录自动登记：目录存在 + 非噪声（复用 _is_noise 规则）。
+
+    返回 (ok, reason)；ok=False 时 reason 说明跳过原因（无 cwd/目录不存在/噪声/解析失败）。
+    只读判定、不写数据库 —— 供 CLI `discover` 入库 session 时自动登记受管目录
+    （修复 discover→scan 链路：scan_all 只扫 dirs 表已登记目录，dirs 为空则产出文件
+    永远扫不到）。
+    """
+    if cwd is None:
+        return False, "无 cwd"
+    if home is None:
+        home = Path.home()
+    try:
+        home = home.resolve()
+    except (OSError, RuntimeError):
+        pass
+    try:
+        resolved = cwd.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False, "路径解析失败"
+    if not resolved.is_dir():
+        return False, "目录不存在"
+    is_noise, reason = _is_noise(resolved, home)
+    if is_noise:
+        return False, reason
+    return True, ""
 
 
 def discover_workdirs(

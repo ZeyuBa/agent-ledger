@@ -203,11 +203,20 @@ def discover_cmd(
     limit: int = typer.Option(100, "--limit", help="最多显示 N 个 session（默认 100）"),
     by_workdir: bool = typer.Option(False, "--by-workdir", help="切换到旧目录聚合视图（add 受管目录）"),
     no_scan: bool = typer.Option(False, "--no-scan", help="入库后不自动扫描（兼容旧行为）"),
+    register_dirs: bool | None = typer.Option(
+        None,
+        "--register-dirs/--no-register-dirs",
+        help="入库时自动登记受管目录（默认：仅登记有产出的有效 cwd；--register-dirs 登记全部有效 cwd；--no-register-dirs 不登记）",
+    ),
 ):
     """自动发现 agent 会话：主视图为 session 卡片（同一 workdir 下多 session 各自成行）。
 
     扫描本机 CodeBuddy/Codex/Claude Code 等 agent 会话，以"一次对话（session）"为单位
     列出候选（工具/会话/时间/意图/目录/状态），供勾选入库；入库写 sessions 表（幂等）。
+    入库时自动把"有效 session cwd"登记为受管目录（dirs 表，幂等），让紧随的
+    `ledger scan` 能扫到这些目录里的产出文件（修复 discover→scan 链路）；
+    默认只登记"探测到产出（file_count>0）且目录存在且非噪声"的 cwd，避免几十个
+    历史空目录污染 dirs；--register-dirs 登记全部有效 cwd，--no-register-dirs 不登记。
     --by-workdir 切换到旧目录聚合视图（聚合 cwd 供 add 登记受管目录）。
     """
     from .agent_detect import TOOL_DISPLAY
@@ -293,11 +302,15 @@ def discover_cmd(
     # --yes：批量入库所有新且非噪声的 session
     if yes:
         to_import = [c for c in candidates if not c.is_noise and not c.already_imported]
+        # 先登记受管目录再入库：import_candidates 内的 attach_dir_ids 会回填 sessions.dir_id
+        dir_stats = _register_session_dirs(conn, candidates, register=register_dirs)
         if not to_import:
             console.print("[yellow]没有需要入库的候选（新且非噪声）。[/]")
+            _print_register_dirs_result(dir_stats)
             return
         stats = SessionStore.import_candidates(conn, to_import)
         _print_session_import_result(stats)
+        _print_register_dirs_result(dir_stats)
         return
 
     # 交互式勾选
@@ -332,6 +345,8 @@ def discover_cmd(
 
     stats = SessionStore.import_candidates(conn, selected)
     _print_session_import_result(stats)
+    dir_stats = _register_session_dirs(conn, selected, register=register_dirs)
+    _print_register_dirs_result(dir_stats)
 
 
 def _session_output_cell(c) -> str:
@@ -351,6 +366,105 @@ def _print_session_import_result(stats: dict) -> None:
         "下一步：[cyan]ledger link --yes[/] 注入意图词 · [cyan]ledger scan[/] 索引产出并按 session 聚类\n"
         "查看已入库：[cyan]ledger sessions list[/]"
     )
+
+
+def _register_session_dirs(
+    conn, candidates, register: bool | None = None
+) -> dict:
+    """把候选 session 的有效 cwd 登记为受管目录（dirs 表，幂等）。
+
+    动机：scan_all 只扫 dirs 表已登记目录；discover 只入库 sessions 不登记 dirs，
+    会导致 `discover --yes → scan` 链路扫 0 个文件（用户拿不到产出）。本函数在
+    session 入库时把其 cwd 同步登记为受管目录，让紧随的 scan 能扫到产出。
+
+    register 三态（对应 discover 的 --register-dirs/--no-register-dirs 选项）：
+      - None（默认 auto）：仅登记"探测到产出（file_count>0）且目录存在且非噪声"的
+        cwd —— 避免历史几十个空目录污染 dirs，聚焦有产出的 session；
+      - True（--register-dirs）：登记全部"目录存在且非噪声"的 cwd（显式全量）；
+      - False（--no-register-dirs）：不登记，保持纯 session 入库（兼容旧行为）。
+
+    有效性判定：复用 discover.is_registerable_cwd（目录存在 + 复用 _is_noise 规则，
+    自动跳过用户主目录 / agent 工具目录 / 系统临时目录 / 不存在目录 / 无 cwd）。
+    幂等：dirs.path UNIQUE + INSERT OR IGNORE，已登记路径自动跳过。
+    容错：单条写入失败不中断；label 聚合同一目录的多 agent 工具展示名（如
+    "Codex+Claude Code"），便于识别来源。
+    返回 {"registered", "already", "skipped", "reasons"}。
+    """
+    from .agent_detect import TOOL_DISPLAY
+    from .discover import is_registerable_cwd
+
+    if register is False:
+        return {"registered": 0, "already": 0, "skipped": 0, "reasons": {}}
+
+    by_path: dict[str, set[str]] = {}
+    skipped_paths: set[str] = set()
+    reasons: dict[str, int] = {}
+
+    def _skip(reason: str, key: str | None = None) -> None:
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if key is not None:
+            skipped_paths.add(key)
+
+    for c in candidates:
+        if c.cwd is None:
+            _skip("无 cwd")
+            continue
+        try:
+            key = str(c.cwd.resolve())
+        except (OSError, RuntimeError, ValueError):
+            _skip("路径解析失败")
+            continue
+        # auto 模式：只登记"探测到产出"的 session cwd（file_count=0 的纯对话跳过）
+        if register is not True and c.file_count <= 0:
+            _skip("无产出（file_count=0）", key)
+            continue
+        ok, reason = is_registerable_cwd(c.cwd)
+        if not ok:
+            _skip(reason, key)
+            continue
+        by_path.setdefault(key, set()).add(c.tool)
+
+    registered = 0
+    already = 0
+    for path, tools in sorted(by_path.items()):
+        label = "+".join(sorted(TOOL_DISPLAY.get(t, t) for t in tools)) or "session-auto"
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO dirs(path, label) VALUES(?, ?)", (path, label)
+            )
+            if cur.rowcount:
+                registered += 1
+            else:
+                already += 1
+        except Exception:
+            # 单条失败（极少见，如 path 格式异常）不中断整批
+            already += 1
+    conn.commit()
+    return {
+        "registered": registered,
+        "already": already,
+        "skipped": len(skipped_paths),
+        "reasons": reasons,
+    }
+
+
+def _print_register_dirs_result(stats: dict) -> None:
+    """自动登记受管目录的结果提示（discover 主视图共用）。"""
+    registered = stats["registered"]
+    if registered:
+        console.print(
+            f"[bold green]✓ 已登记 {registered} 个受管目录[/]（来源：agent 会话）"
+        )
+        if stats.get("already"):
+            console.print(f"[dim]  另 {stats['already']} 个目录已登记过（幂等跳过）[/]")
+        console.print("  下一步：[cyan]ledger scan[/] 索引这些目录中的产出文件")
+        return
+    other = stats.get("skipped", 0) + stats.get("already", 0)
+    if other:
+        console.print(
+            f"[dim]本次未新增受管目录（跳过 {other} 个：无 cwd/无产出/目录不存在或噪声/已登记）。"
+            f"手动登记：[cyan]ledger add <目录>[/] · 查看：[cyan]ledger dirs[/][/]"
+        )
 
 
 def _discover_workdirs_view(conn, yes: bool, no_scan: bool) -> None:

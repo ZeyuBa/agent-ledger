@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at     TEXT DEFAULT '',                        -- 会话最后活动时间（可空）
     intents      TEXT NOT NULL DEFAULT '',               -- 意图关键词，';' 分隔（冗余，便于列表/检索）
     prompt_count INTEGER NOT NULL DEFAULT 0,             -- 用户输入条数
-    file_count   INTEGER NOT NULL DEFAULT 0,             -- 关联产出文件数（冗余统计，回填后刷新）
+    file_count   INTEGER NOT NULL DEFAULT 0,             -- 实际关联产出文件数（scan/backfill 后刷新；discover 产出列=探测提及数，见 README）
     source_file  TEXT NOT NULL DEFAULT '',               -- 来源会话文件路径（溯源/损坏定位）
     format       TEXT NOT NULL DEFAULT 'jsonl',          -- json / jsonl / codebuddy_history
     status       TEXT NOT NULL DEFAULT 'imported',       -- imported=已入库 / error=源文件解析失败（占位）

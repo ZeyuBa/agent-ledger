@@ -194,7 +194,14 @@ class SessionStore:
 
     @staticmethod
     def refresh_file_counts(conn: sqlite3.Connection) -> int:
-        """刷新所有 sessions.file_count（冗余统计：关联 files 行数）。返回更新行数。"""
+        """刷新所有 sessions.file_count（冗余统计：关联 files 行数）。返回更新行数。
+
+        file_count 语义（方案 A，2026-08-09 修复决策，与 README 一致）：
+        sessions 表 file_count = **实际关联产出文件数**（files.session_id 命中数），
+        scan / backfill / link 之后刷新；discover 表格的「产出列」= 探测阶段会话涉及
+        文件数（tool_use 提及，不读本列），两者口径不同属预期——0 表示"台账中尚未
+        关联到产出"，用户可在 discover 视图仍看到探测提及数。
+        """
         rows = conn.execute("SELECT id FROM sessions").fetchall()
         for r in rows:
             cnt = conn.execute(

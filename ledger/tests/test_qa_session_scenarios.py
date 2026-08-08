@@ -575,3 +575,270 @@ def test_config_session_merge_persist(tmp_path: Path, monkeypatch: pytest.Monkey
     # 非法键有明确报错
     with pytest.raises(ValueError):
         _set_config_value(cfg2, "cluster.no_such_key", "1")
+
+
+# ---------------------------------------------------------------------------
+# D1 discover --yes 自动登记受管目录（修复 discover→scan 链路断裂）
+#   根因：discover 只入库 sessions、不登记 dirs；scan_all 只扫 dirs 表已登记目录
+#   → dirs 为空 → scan 扫 0 文件、link 注入 0 文件。此处补 CLI 级测试。
+# ---------------------------------------------------------------------------
+
+
+def _mock_candidates(
+    workdir: Path,
+    extra: list[CandidateSession] | None = None,
+) -> list[CandidateSession]:
+    """构造 discover 候选：1 个有效有产出 session + 可选附加候选。"""
+    cands = [
+        CandidateSession(
+            tool="codex", session_id="s1", cwd=workdir,
+            started_at="2026-08-09 10:00:00", intents=["抖音", "清洗"],
+            prompt_count=1, file_count=2,
+            exists=True, is_noise=False,
+        ),
+    ]
+    if extra:
+        cands.extend(extra)
+    return cands
+
+
+def _mock_db_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "cli_d1.db"):
+    """CLI 测试公共打桩：_db_conn → 临时库 + 固定列宽。返回 (conn, runner)。"""
+    from typer.testing import CliRunner
+
+    import ledger.cli as cli_mod
+    from ledger.cli import app
+
+    conn = ensure_db(tmp_path / name)
+    monkeypatch.setattr(cli_mod, "_db_conn", lambda: conn)
+    monkeypatch.setenv("COLUMNS", "160")
+    return conn, CliRunner(), app
+
+
+def test_cli_discover_yes_registers_output_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """discover --yes：有产出的有效 cwd 自动登记为受管目录（label 标注来源 agent）。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["discover", "--yes"])
+    assert result.exit_code == 0, result.stdout
+
+    rows = conn.execute("SELECT path, label FROM dirs").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(workdir.resolve())
+    assert rows[0]["label"] == "Codex"  # TOOL_DISPLAY['codex']
+    assert "已登记 1 个受管目录" in result.stdout
+    # 入库后 sessions.dir_id 已回填（先登记 dirs 再 import → attach_dir_ids 生效）
+    sid = conn.execute("SELECT id FROM sessions").fetchone()["id"]
+    row = conn.execute("SELECT dir_id FROM sessions WHERE id=?", (sid,)).fetchone()
+    assert row["dir_id"] is not None
+    conn.close()
+
+
+def test_cli_discover_yes_registers_dirs_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """幂等：二次 discover --yes 不重复登记 dirs（dirs.path UNIQUE + INSERT OR IGNORE）。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    r1 = runner.invoke(app, ["discover", "--yes"])
+    assert r1.exit_code == 0
+    assert conn.execute("SELECT COUNT(*) c FROM dirs").fetchone()["c"] == 1
+
+    r2 = runner.invoke(app, ["discover", "--yes"])
+    assert r2.exit_code == 0
+    assert conn.execute("SELECT COUNT(*) c FROM dirs").fetchone()["c"] == 1  # 不重复
+    assert conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"] == 1  # session 也不重复
+    conn.close()
+
+
+def test_cli_discover_yes_skips_noise_and_nonexistent_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """噪声/不存在/无 cwd 的 session cwd 不登记为受管目录。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    noise_dir = tmp_path / "proj" / ".codex"  # 路径含 agent 工具目录名 → 噪声
+    noise_dir.mkdir(parents=True)
+    ghost = tmp_path / "ghost"                # 目录不存在
+    extra = [
+        CandidateSession(
+            tool="codex", session_id="s2", cwd=noise_dir,
+            started_at="2026-08-09 11:00:00", intents=["内部"],
+            prompt_count=1, file_count=1,
+            exists=True, is_noise=False,  # 恶意/旧数据：is_noise 标志被绕过，登记前必须复核
+        ),
+        CandidateSession(
+            tool="codex", session_id="s3", cwd=ghost,
+            started_at="2026-08-09 12:00:00", intents=["幽灵"],
+            prompt_count=1, file_count=1,
+            exists=False, is_noise=True,
+        ),
+        CandidateSession(
+            tool="chatgpt", session_id="s4", cwd=None,
+            started_at="2026-08-09 13:00:00", intents=["无目录"],
+            prompt_count=1, file_count=0,
+            exists=False, is_noise=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir, extra),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["discover", "--yes"])
+    assert result.exit_code == 0, result.stdout
+
+    rows = conn.execute("SELECT path FROM dirs").fetchall()
+    assert len(rows) == 1                       # 仅有效有产出的 workdir
+    assert rows[0]["path"] == str(workdir.resolve())
+    conn.close()
+
+
+def test_cli_discover_yes_no_register_dirs_disables_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--no-register-dirs：保持纯 session 入库，不登记任何 dirs（兼容旧行为）。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["discover", "--yes", "--no-register-dirs"])
+    assert result.exit_code == 0, result.stdout
+
+    assert conn.execute("SELECT COUNT(*) c FROM dirs").fetchone()["c"] == 0
+    assert conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"] == 1  # session 仍入库
+    conn.close()
+
+
+def test_cli_discover_yes_register_dirs_all_registers_no_output_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--register-dirs：显式全量登记，即使 file_count=0 的有效 cwd 也登记。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    empty_dir = tmp_path / "empty_proj"
+    empty_dir.mkdir(parents=True)
+    extra = [
+        CandidateSession(
+            tool="claude_code", session_id="s2", cwd=empty_dir,
+            started_at="2026-08-09 11:00:00", intents=["纯对话"],
+            prompt_count=1, file_count=0,
+            exists=True, is_noise=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir, extra),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["discover", "--yes", "--register-dirs"])
+    assert result.exit_code == 0, result.stdout
+
+    rows = conn.execute("SELECT path, label FROM dirs ORDER BY path").fetchall()
+    assert len(rows) == 2
+    paths = {r["path"] for r in rows}
+    assert paths == {str(workdir.resolve()), str(empty_dir.resolve())}
+    # 同目录多 agent 工具 → label 聚合展示名
+    by_path = {r["path"]: r["label"] for r in rows}
+    assert by_path[str(workdir.resolve())] == "Codex"
+    assert by_path[str(empty_dir.resolve())] == "Claude Code"
+    conn.close()
+
+
+def test_cli_discover_yes_label_aggregates_multi_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一 cwd 被多 agent 使用 → label 聚合（"Codex+Claude Code"），只登记 1 条。"""
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    extra = [
+        CandidateSession(
+            tool="claude_code", session_id="s2", cwd=workdir,
+            started_at="2026-08-09 11:00:00", intents=["报表"],
+            prompt_count=1, file_count=1,
+            exists=True, is_noise=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        "ledger.discover.discover_sessions",
+        lambda **kw: _mock_candidates(workdir, extra),
+    )
+    conn, runner, app = _mock_db_cli(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["discover", "--yes"])
+    assert result.exit_code == 0, result.stdout
+
+    rows = conn.execute("SELECT path, label FROM dirs").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["label"] == "Claude Code+Codex"  # 按展示名字母序聚合
+    conn.close()
+
+
+def test_e2e_discover_yes_scan_associates_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """端到端：discover --yes 自动登记目录 → scan 索引产出并关联 session → file_count>0。"""
+    from datetime import datetime
+    from typer.testing import CliRunner
+
+    import ledger.cli as cli_mod
+    import ledger.discover as discover_mod
+    from ledger.cli import app
+
+    # 隔离真实用户配置（LLM/聚类设置），保证 scan 走默认规则摘要
+    monkeypatch.setenv("LEDGER_HOME", str(tmp_path / "ledger_home"))
+
+    now = datetime.now()
+    started = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    home = tmp_path / "home"
+    workdir = tmp_path / "proj"
+    workdir.mkdir(parents=True)
+    (workdir / "clean_v2.py").write_text("# 抖音订单清洗脚本\nprint('ok')\n", encoding="utf-8")
+    _make_codex_session(
+        home, str(workdir.resolve()), "s1", started,
+        ["把抖音订单清洗一下"], files=[str(workdir / "clean_v2.py")],
+    )
+
+    conn = ensure_db(tmp_path / "e2e_cli.db")
+    monkeypatch.setattr(cli_mod, "_db_conn", lambda: conn)
+    monkeypatch.setenv("COLUMNS", "160")
+
+    # 让 CLI discover 使用 fake home（默认探测真实 home 扫不到测试会话）
+    real_discover = discover_mod.discover_sessions
+
+    def fake_discover(**kw):
+        kw["home"] = home
+        return real_discover(**kw)
+
+    monkeypatch.setattr("ledger.discover.discover_sessions", fake_discover)
+
+    runner = CliRunner()
+
+    # 1) discover --yes：session 入库 + 自动登记目录
+    result = runner.invoke(app, ["discover", "--yes"])
+    assert result.exit_code == 0, result.stdout
+    assert "已登记 1 个受管目录" in result.stdout
+    assert conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"] == 1
+    dirs = conn.execute("SELECT path FROM dirs").fetchall()
+    assert [r["path"] for r in dirs] == [str(workdir.resolve())]
+
+    # 2) scan：索引产出文件 + 保守关联到 session（目录子树 + 时间窗 + 文件名命中）
+    result2 = runner.invoke(app, ["scan"])
+    assert result2.exit_code == 0, result2.stdout
+    files = conn.execute("SELECT id, name, session_id FROM files").fetchall()
+    assert len(files) == 1
+    assert files[0]["name"] == "clean_v2.py"
+    sid = conn.execute("SELECT id FROM sessions").fetchone()["id"]
+    assert files[0]["session_id"] == sid  # 文件已关联 session
+
+    # 3) file_count 语义（方案 A）：sessions 表=实际关联数（scan 后刷新）
+    s = conn.execute("SELECT file_count FROM sessions WHERE id=?", (sid,)).fetchone()
+    assert s["file_count"] == 1
+    conn.close()

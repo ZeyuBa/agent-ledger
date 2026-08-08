@@ -29,7 +29,7 @@
 | 归档治理 | 重要任务一键归档到 `~/.ledger/vault/`，原地留快捷方式（符号链接 / .url / .lnk），原目录清爽 |
 | AI 产出标记 | 疑似 AI 产出的文件打上"AI 产出"徽章（扩展名/噪音词启发式，仅标记不过滤） |
 | 跨会话意图注入 | 探测本机 CodeBuddy/Codex/Claude Code 等 agent 会话，把只存在于对话里的意图词（如"抖音/清洗"）**按 session 维度**写回 `source_hint`，同目录多 session 互不污染 |
-| 自动发现 session/workdir | `ledger discover` 主视图列出 session 卡片供勾选入库（列含产出，`0` 标「无产出」；`--by-workdir` 切换旧目录聚合视图） |
+| 自动发现 session/workdir | `ledger discover` 主视图列出 session 卡片供勾选入库（列含产出，`0` 标「无产出」；`--by-workdir` 切换旧目录聚合视图）。入库时**自动把有效 session cwd 登记为受管目录**（默认仅登记有产出的目录，`--register-dirs` 全量 / `--no-register-dirs` 关闭），让紧随的 `ledger scan` 能直接索引到产出文件 |
 | 零侵入 | 默认只读扫描，不移动、不删除任何文件；写操作全部显式触发 |
 
 ## 安装
@@ -55,7 +55,9 @@ ledger add D:\agent-work\orders
 
 # 2a. 或自动发现：扫描本机 agent 会话（CodeBuddy/Codex/Claude Code 等），
 #     主视图以"一次对话（session）"为单位列出候选（同一 workdir 多 session 各自成行），
-#     勾选或 --yes 批量入库；--by-workdir 切换旧目录聚合视图（add 受管目录）
+#     勾选或 --yes 批量入库；入库时自动把有产出的 session 目录登记为受管目录，
+#     因此紧随的 ledger scan 就能索引到这些目录里的产出文件；
+#     --by-workdir 切换旧目录聚合视图（add 受管目录）
 ledger discover
 ledger discover --yes
 
@@ -95,7 +97,7 @@ ledger open 12
 | `ledger init [--db]` | 初始化数据库（默认 `LEDGER_DB` 环境变量或 `~/.ledger/ledger.db`） |
 | `ledger add <dir> [--label]` | 登记受管目录（可带标签，如来源 agent 名） |
 | `ledger dirs` | 列出受管目录 |
-| `ledger discover [--yes] [--workdir P] [--tool T] [--limit N] [--by-workdir] [--no-scan]` | 自动发现 agent 会话：主视图为 session 卡片（同一 workdir 多 session 各自成行），入库写 sessions 表（幂等）；`--by-workdir` 切旧目录聚合视图 |
+| `ledger discover [--yes] [--workdir P] [--tool T] [--limit N] [--by-workdir] [--no-scan] [--register-dirs/--no-register-dirs]` | 自动发现 agent 会话：主视图为 session 卡片（同一 workdir 多 session 各自成行），入库写 sessions 表（幂等）；入库时自动登记受管目录（默认仅登记有产出的有效 cwd，`--register-dirs` 全量 / `--no-register-dirs` 关闭）；`--by-workdir` 切旧目录聚合视图 |
 | `ledger scan [--dir <path>]` | 全量/增量扫描并聚类任务（session 主信号 + 老库兜底） |
 | `ledger find <关键词>` | 内容级检索 |
 | `ledger tasks [--archived]` | 任务时间线 |
@@ -152,11 +154,22 @@ ledger serve
 为了最大化收益，建议在每次 agent 会话结束后执行：
 
 ```bash
-ledger scan
-ledger discover --yes   # 以 session 为单位入库本次会话（同一 workdir 多 session 各自成行）
+ledger discover --yes   # 以 session 为单位入库本次会话，并自动登记有产出的工作目录
+ledger scan             # 索引产出文件并按 session 聚类（新增文件自动关联会话）
 ledger link --yes       # 按 session 注入意图词，关联产出文件（"抖音/清洗"可检索）
 ledger scan             # 按 session 主信号重新聚类（标题含意图词）
 ```
+
+> **discover → scan 链路**：`ledger discover --yes` 入库 session 时，会把"探测到产出且
+> 目录存在、非噪声"的 session cwd 自动登记为受管目录（`dirs` 表，幂等，label 标注来源
+> agent），因此紧随的 `ledger scan` 能直接索引到这些目录里的产出文件，无需手动
+> `ledger add`。默认只登记有产出的目录，避免几十个历史空目录污染 `dirs`；
+> 如需全量登记用 `--register-dirs`，保持纯 session 入库用 `--no-register-dirs`。
+>
+> **file_count 口径（方案 A）**：discover 表格的「产出列」= 探测阶段会话涉及文件数
+> （tool_use 提及，只读展示）；sessions 表 `file_count` = 实际关联产出文件数
+> （scan/backfill 后由 `files.session_id` 统计刷新）。两者口径不同属预期：
+> 0 表示"台账中尚未关联到产出"，可在 discover 视图看到探测提及数。
 
 `ledger link` 只读探测 CodeBuddy / Codex / Claude Code / Cursor / ChatGPT Desktop / Gemini 的会话文件
 （跨平台：macOS `~`/`~/Library/Application Support`、Windows `%USERPROFILE%`/`%APPDATA%`），
