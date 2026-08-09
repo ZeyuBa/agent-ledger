@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -139,6 +140,48 @@ def _extract_line(obj: dict) -> _LineInfo:
     elif isinstance(obj.get("content"), str) and info.role in ("user", "assistant"):
         info.text = obj["content"]
 
+    # 形态 D：Grok (xAI) 风格 {"type":"user"|"assistant",...}
+    # （无 role 字段，type 即角色；user 的 content 是 text block 列表，
+    #   assistant 的 content 多为空串且带 tool_calls；system 行是系统提示，跳过文本）
+    elif (
+        typ in ("user", "assistant")
+        and not info.role
+        and (isinstance(obj.get("content"), list) or obj.get("tool_calls"))
+    ):
+        info.role = typ
+        content = obj.get("content")
+        if isinstance(content, list):
+            texts: list[str] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text":
+                    texts.append(str(block.get("text", "")))
+            info.text = "\n".join(texts)
+        elif isinstance(content, str):
+            info.text = content
+        # Grok 真实用户查询包在 <user_query>...</user_query> 内：去掉外壳保留真实意图
+        if info.role == "user":
+            m = re.search(r"<user_query>(.*?)</user_query>", info.text, re.S)
+            if m:
+                info.text = m.group(1).strip()
+        # Grok assistant tool_calls：{name, arguments:"{...}"} 提取涉及文件
+        for tc in obj.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            args = tc.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (json.JSONDecodeError, ValueError):
+                    args = None
+            if isinstance(args, dict):
+                for key in ("file_path", "notebook_path", "path", "target_file"):
+                    val = args.get(key)
+                    if isinstance(val, str) and val.strip():
+                        info.file_paths.append(val.strip())
+                        break
+
     # 形态 C：Codex rollout（response_item / session_meta）
     if typ == "response_item" and isinstance(obj.get("payload"), dict):
         payload = obj["payload"]
@@ -176,8 +219,129 @@ def _extract_line(obj: dict) -> _LineInfo:
     return info
 
 
+def _decode_grok_cwd(path: Path) -> str:
+    """从 Grok 会话文件路径解码 cwd：sessions 目录以下第一层都是 URL 编码的 cwd。
+
+    支持两种结构（以父目录是否为 sessions 根目录区分）：
+    - 两层：sessions/<编码cwd>/<uuid>/chat_history.jsonl → 祖父目录是编码 cwd；
+    - 扁平：sessions/<编码cwd>/chat_history.jsonl         → 父目录即编码 cwd。
+    """
+    try:
+        p = Path(path)
+        if p.parent.parent.name == "sessions":
+            # 扁平兜底：父目录直接是编码 cwd 目录
+            return urllib.parse.unquote(p.parent.name)
+        # 两层结构：父目录是 uuid，祖父目录是编码 cwd 目录
+        return urllib.parse.unquote(p.parent.parent.name)
+    except (IndexError, ValueError, OSError):
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 内部注入清洗（解析层主修复）：Codex / CodeBuddy / Grok 会把系统注入收进 role=user 消息，
+# 若整体进入 prompts 会污染意图词与任务标题（真实 bug：任务 #13 app;action;string;confirmation）。
+# ---------------------------------------------------------------------------
+
+# 内部注入块前缀：agent 工具以 XML 标签包裹的系统注入，非真实用户意图。
+# **全部小写**：`_clean_injected_prompt` 用 `low.lower()` 比较（大小写不敏感），
+# 大写前缀（如 <INSTRUCTIONS>）会永远匹配不上，导致注入块漏网（QA Round 1 发现）。
+# - 既有（迭代 1）：CodeBuddy system-reminder / 命令回显、Grok user_info / git_status 环境快照；
+# - 本次新增（Codex）：<skill> SKILL.md 全文、<INSTRUCTIONS> AGENTS.md 指令、<environment_context>
+#   环境快照、<codex_internal_context> 线程目标、<in-app-browser-context> 浏览器状态、
+#   <turn_aborted> 中断通知、<recommended_plugins> 插件推荐、<app-context>/<permissions>/<collaboration_mode>
+#   /<plugins_instructions>/<skills_instructions> 开发者提示。
+# 注：<user_query>（Grok 真实查询外壳）不在此列——它在 _extract_line 形态 D 已剥壳，
+#     这里兜底时若再遇 <user_query> 由 _strip_xml_blocks 剥壳保留内部真实内容。
+_INJECT_PREFIXES = (
+    "<system-reminder", "<command-name", "<local-command", "<command-output",
+    "<command-result", "<user_info", "<git_status", "<skill", "<instructions",
+    "<environment_context", "<codex_internal_context", "<in-app-browser-context",
+    "<turn_aborted", "<recommended_plugins", "<app-context", "<permissions",
+    "<collaboration_mode", "<plugins_instructions", "<skills_instructions",
+)
+
+# Codex 元数据头（无 XML 包裹但为系统注入，非真实用户意图）：AGENTS.md 指令全文、
+# Response annotations（Codex 把选中片段回注给用户当批注，非真实提问）。
+_INJECT_HEADERS = ("# agents.md instructions", "# response annotations")
+
+# XML 开标签：<tag ...>（标签名小写字母开头，可含 - / _，后接属性或直接 >）
+_XML_OPEN_TAG_RE = re.compile(r"^<\s*([a-zA-Z][\w\-]*)(?:\s[^>]*)?>")
+# Codex skill 引用链接：[$skill:name](path)（会话自动注入，非真实用户输入）
+_SKILL_LINK_RE = re.compile(r"^\[\$[^\]]+\]\([^)]*\)")
+# 真实查询容器标签：剥壳**保留内部内容**（Grok <user_query>…真实查询…</user_query>），
+# 而非像注入块那样整块剥离。
+_INJECT_UNWRAP_TAGS = frozenset({"user_query"})
+
+
+def _strip_xml_blocks(text: str) -> str:
+    """剥离开头连续的 XML 注入块（<tag>...</tag>），返回剩余文本（strip 后，可空）。
+
+    - 仅剥离**完整闭合**的块（以 <tag...> 开头、含对应 </tag>），块后的真实内容保留：
+      "<in-app-browser-context>…</in-app-browser-context>\\n\\n## My request for Codex:…"
+      → 剥离后保留 "## My request for Codex:…"（真实用户请求不被误删）；
+      "<image name=[Image #1]>\\n</image>\\n[Image #1] 视频长这样…" → 保留 "[Image #1] 视频长这样…"；
+    - 容器标签（<user_query>）剥壳保留内部真实内容，不整块剥离；
+    - 连续块循环剥离，块间允许空白/换行（每次匹配前 lstrip，避免 `^` 锚定被前导空白卡住）：
+      "<skill>…</skill>\\n<environment_context>…</environment_context>\\n真实内容"
+      → 两个注入块依次剥除，保留 "真实内容"；
+    - 用户手打 XML 文档（<xml>…</xml> 整段）被剥属可接受误判（真实输入一般不以 '<' 开头）。
+    """
+    remaining = text
+    while True:
+        remaining = remaining.lstrip()
+        if not remaining:
+            return ""
+        m = _XML_OPEN_TAG_RE.match(remaining)
+        if not m:
+            break
+        tag = m.group(1)
+        close = f"</{tag}>"
+        end = remaining.find(close)
+        if end == -1:
+            break  # 无闭合标签：不是完整注入块（可能是真实代码片段），保留
+        if tag.lower() in _INJECT_UNWRAP_TAGS:
+            # 容器标签：剥壳保留内部内容
+            return remaining[m.end():end].strip()
+        remaining = remaining[end + len(close):]
+        if not remaining.strip():
+            return ""
+    return remaining.strip()
+
+
+def _clean_injected_prompt(text: str) -> str:
+    """清洗 user 消息中的内部系统注入，返回应入库的提示文本（'' 表示整条为注入，跳过）。
+
+    解析层主修复（同类问题第二次：Codex skill 注入）。策略：
+    1. 剥离开头连续的 XML 注入块（<skill>/<INSTRUCTIONS>/<environment_context>/…），
+       块后的真实用户内容保留；
+    2. 剥离后若剩余仍以已知注入前缀开头（无闭合标签的命令回显等）→ 整条跳过；
+    3. Codex 元数据头（# AGENTS.md instructions / # Response annotations）→ 整条跳过；
+    4. 剥除开头的 [$skill](path) 引用链接（Codex 会话自动注入），链接后真实内容保留；
+    5. 其余为真实用户输入，原样返回。
+    """
+    s = text.strip()
+    if not s:
+        return ""
+    remaining = _strip_xml_blocks(s)
+    if not remaining:
+        return ""
+    low = remaining.lower()
+    if low.startswith(_INJECT_PREFIXES):
+        return ""
+    if low.startswith(_INJECT_HEADERS):
+        return ""
+    while remaining.startswith("[$"):
+        m = _SKILL_LINK_RE.match(remaining)
+        if not m:
+            break
+        remaining = remaining[m.end():].strip()
+        if not remaining:
+            return ""
+    return remaining
+
+
 def _parse_jsonl_file(path: Path, tool: str = "") -> list[SessionRecord]:
-    """解析 jsonl 会话全文（Claude Code / CodeBuddy projects / Codex rollout）。"""
+    """解析 jsonl 会话全文（Claude Code / CodeBuddy projects / Codex rollout / Grok chat_history）。"""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -199,7 +363,10 @@ def _parse_jsonl_file(path: Path, tool: str = "") -> list[SessionRecord]:
         info = _extract_line(obj)
         if info.session_id and not default_sid:
             default_sid = info.session_id
-        sid = info.session_id or default_sid or path.stem
+        # Grok JSONL 无 sessionId 字段：回退到 UUID 目录名（path.parent.name），
+        # 而非文件名 chat_history（否则所有会话都叫 chat_history）
+        fallback_sid = path.parent.name if tool == "grok" else path.stem
+        sid = info.session_id or default_sid or fallback_sid
         if sid not in builders:
             builders[sid] = {
                 "cwd": "",
@@ -213,14 +380,19 @@ def _parse_jsonl_file(path: Path, tool: str = "") -> list[SessionRecord]:
         rec = builders[sid]
         if info.cwd and not rec["cwd"]:
             rec["cwd"] = info.cwd
+        if tool == "grok" and not rec["cwd"]:
+            # Grok JSONL 无 cwd 字段：从 URL 编码的会话目录名解码
+            rec["cwd"] = _decode_grok_cwd(path)
         if info.timestamp and (not rec["started_at"] or info.timestamp < rec["started_at"]):
             rec["started_at"] = info.timestamp
         if info.timestamp and info.timestamp > rec["ended_at"]:
             rec["ended_at"] = info.timestamp
         if info.role == "user" and info.text.strip():
-            text = info.text.strip()
-            # 跳过内部系统注入（CodeBuddy 的 system-reminder / 命令回显），非真实用户意图
-            if text.startswith(("<system-reminder", "<command-name", "<local-command", "<command-output", "<command-result")):
+            # 清洗内部系统注入（CodeBuddy system-reminder / 命令回显、Grok user_info /
+            # git_status 环境快照、Codex skill / AGENTS.md / environment_context 等），
+            # 非真实用户意图；清洗后为空则跳过，否则保留（含注入块后的真实内容）
+            text = _clean_injected_prompt(info.text)
+            if not text:
                 continue
             rec["prompts"].append(text)
         for f in info.file_paths:
@@ -423,10 +595,17 @@ _STOPWORDS_ZH_SINGLE = frozenset(
 
 # Codex / agent 评测与系统注入噪声（AGENTS.md、permissions、评估文本等，非真实用户任务意图）。
 # 与文档频率过滤配合：这里只放**明确**的环境/评测词；其余高频环境词由语料级 DF 过滤覆盖。
+# 迭代 3 新增（同类问题第二次：Codex skill/线程目标注入）——仅放与已知注入模板强关联的词，
+# 保守起见**不放** app/action/string/await/number/status/complete/current 等常见技术词
+# （"app 开发"/"git status" 等真实查询可能用到）；注入文本在解析层已拦，这里是意图层兜底。
 _EVAL_NOISE_EN = frozenset(
     """
     answer answers bad good no yes root instructions agent agents shell zsh cwd
     environment environment_context context permissions approval approve approved
+    confirmation completion evidence treat
+    current_date permission_profile timezone filesystem workspace_roots turn_aborted
+    codex_internal_context in_app_browser_context recommended_plugins sandbox_mode
+    collaboration_mode plugins_instructions skills_instructions ambient_ui_state app_context
     """.split()
 )
 

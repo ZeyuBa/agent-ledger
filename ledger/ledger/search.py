@@ -1,7 +1,9 @@
-"""检索：查询归一化 + LIKE/FTS5 组合检索，中文友好。
+"""检索：查询归一化 + LIKE/FTS5 组合检索 + SimHash"疑似跑过"提示，中文友好。
 
 - `_normalize_query`：去"上次那个/的结果/帮我找/的"等口语填充词（简化版）
 - LIKE 中文子串为主通道，FTS5 英文/文件名加分，字段加权排序（name/summary/tags）
+- `find_related_tasks`：LIKE 匹配历史任务为主，另用 simhash 指纹相似度辅助——
+  相似度 ≥ `SIMHASH_SIM_THRESHOLD` 的历史任务也纳入（"这活是不是跑过"）
 - `_semantic_search` 仅留接口（返回空 dict）；`semantic=True` 未配置时
   返回关键词结果并标注 `semantic: 'unavailable'`，绝不报错
 - trigram 仅留配置项（未启用，LIKE 主通道不受影响）
@@ -10,6 +12,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+
+from .similarity import simhash, simhash_similarity
 
 # FTS5 的 unicode61 分词对中文不友好（整句当一个 token），
 # 因此中文主要靠 LIKE 子串匹配；英文/数字/文件名用 FTS5 加分。
@@ -61,6 +65,9 @@ SEARCH_FIELDS = "path, name, summary, detail, tags, source_hint"
 # LIKE 命中权重：命中字段越多/越靠前，分数越高
 # source_hint（E03 会话意图词注入）纳入检索：让只存在于会话里的意图词可命中
 FIELD_WEIGHT = {"name": 5, "summary": 4, "tags": 3, "source_hint": 2, "path": 2, "detail": 1}
+
+# "疑似跑过"重复任务检测的 SimHash 相似度阈值（0~1，越接近 1 越像）
+SIMHASH_SIM_THRESHOLD = 0.8
 
 
 def _semantic_search(conn: sqlite3.Connection, q: str, top_n: int) -> dict:
@@ -174,16 +181,60 @@ def search(
     return results
 
 
-def find_related_tasks(conn: sqlite3.Connection, query: str, limit: int = 5) -> list[dict]:
-    """检索时关联提示：相似主题的历史任务（用于"这活是不是跑过"）。"""
-    terms = _like_terms(query)
+def _related_task_candidates(
+    conn: sqlite3.Connection, query: str
+) -> tuple[list[dict], list[dict]]:
+    """计算历史任务候选：返回 (LIKE 命中, SimHash 命中)，均未截断。
+
+    - LIKE 命中：title/dir_path 含查询子串（match_type="like"，按 started_at 倒序）；
+    - SimHash 命中：查询与任务标题指纹相似度 ≥ SIMHASH_SIM_THRESHOLD
+      （match_type="simhash"，按相似度降序）；
+    - 任务量级小（几十~几百），每次检索全量计算可接受。
+    """
+    q = _normalize_query(query)
+    if not q:
+        return [], []
+    terms = _like_terms(q)
     if not terms:
-        return []
+        return [], []
     rows = conn.execute(
         """SELECT t.*, d.path AS dir_path FROM tasks t
            LEFT JOIN dirs d ON d.id = t.dir_id
-           WHERE t.title LIKE ? OR t.dir_path LIKE ?
-           ORDER BY t.started_at DESC LIMIT ?""",
-        (f"%{terms[0]}%", f"%{terms[0]}%", limit),
+           ORDER BY t.started_at DESC"""
     ).fetchall()
-    return [dict(r) for r in rows]
+
+    like_matches: list[dict] = []
+    simhash_matches: list[dict] = []
+    for t in [dict(r) for r in rows]:
+        title = (t.get("title") or "").strip()
+        dir_path = t.get("dir_path") or ""
+        like_hit = any(term in title or term in dir_path for term in terms)
+        similarity = 0.0
+        if title:
+            similarity = simhash_similarity(q, title)
+        t["similarity"] = round(similarity, 3)
+        if like_hit:
+            t["match_type"] = "like"
+            like_matches.append(t)
+        elif similarity >= SIMHASH_SIM_THRESHOLD:
+            t["match_type"] = "simhash"
+            simhash_matches.append(t)
+    # like 保持 started_at 倒序（原 ORDER BY 语义）；simhash 按相似度降序
+    simhash_matches.sort(key=lambda t: t["similarity"], reverse=True)
+    return like_matches, simhash_matches
+
+
+def find_related_tasks(conn: sqlite3.Connection, query: str, limit: int = 5) -> list[dict]:
+    """检索时关联提示：相似主题的历史任务（"这活是不是跑过"）。
+
+    LIKE 匹配为主，SimHash 指纹相似度（≥ SIMHASH_SIM_THRESHOLD）辅助；
+    返回任务 dict，额外带 match_type（"like"/"simhash"）与 similarity 字段。
+    """
+    like_matches, simhash_matches = _related_task_candidates(conn, query)
+    return (like_matches + simhash_matches)[:limit]
+
+
+def find_suspected_duplicates(conn: sqlite3.Connection, query: str, limit: int = 5) -> list[dict]:
+    """SimHash"疑似跑过"提示：只返回指纹相似度 ≥ 阈值的历史任务（有检索结果时用）。"""
+    _, simhash_matches = _related_task_candidates(conn, query)
+    return simhash_matches[:limit]

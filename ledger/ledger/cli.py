@@ -888,12 +888,12 @@ def find_cmd(
     query: str = typer.Argument(..., help="搜索关键词，支持中文自然语言"),
     limit: int = typer.Option(30, "--limit", "-n", help="返回条数"),
 ):
-    """检索产出文件（内容级）。"""
+    """检索产出文件（内容级），并提示"疑似跑过"的历史任务。"""
     conn = _db_conn()
     results = search(conn, query, limit=limit)
+    related = find_related_tasks(conn, query)
     if not results:
         console.print(f"[yellow]没有找到与「{query}」相关的结果[/]")
-        related = find_related_tasks(conn, query)
         if related:
             console.print("\n[bold]相关历史任务：[/]")
             for t in related[:5]:
@@ -919,6 +919,15 @@ def find_cmd(
             str(r["id"]), name, r["summary"], tags, task_title,
         )
     console.print(table)
+    # 有结果时也提示"疑似跑过"：SimHash 指纹相似的历史任务（LIKE 命中不算疑似）
+    suspected = [t for t in related if t.get("match_type") == "simhash"]
+    if suspected:
+        console.print("\n[bold yellow]疑似跑过（历史任务指纹相似）：[/]")
+        for t in suspected[:3]:
+            flag = " [dim](已归档)[/]" if t["archived"] else ""
+            sim = t.get("similarity", 0.0)
+            console.print(f"  #{t['id']} {t['title']} [dim](相似度 {sim:.0%})[/]{flag}")
+        console.print("  查看历史任务：[cyan]ledger task <ID>[/]")
     console.print(f"打开文件：[cyan]ledger open <ID>[/] · 查看任务：[cyan]ledger task <ID>[/]")
 
 

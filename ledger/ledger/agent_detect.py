@@ -16,6 +16,7 @@ E03（跨 agent session 解析，接口预留 #5 的可用化）：把"跨 agent
 | Cursor      | ~/.cursor / ~/Library/Application Support/Cursor | %APPDATA%\\Cursor                          |
 | ChatGPT     | ~/Library/Application Support/OpenAI             | %APPDATA%\\OpenAI                          |
 | Gemini      | ~/.gemini / ~/.config/gemini                     | %APPDATA%\\Gemini                          |
+| Grok        | ~/.grok/sessions/<url编码cwd>/<uuid>/chat_history.jsonl | %USERPROFILE%\\.grok\\sessions       |
 
 硬约束（E03）：
 - 路径一律用 `Path.home()` / `os.environ`（USERPROFILE / APPDATA）构造，双平台分支都写；
@@ -39,6 +40,7 @@ TOOL_DISPLAY = {
     "cursor": "Cursor",
     "chatgpt": "ChatGPT Desktop",
     "gemini": "Gemini",
+    "grok": "Grok",
 }
 
 
@@ -227,10 +229,56 @@ def _detect_gemini(home: Path | None) -> list[AgentTool]:
     return out
 
 
+def _detect_grok(home: Path | None) -> list[AgentTool]:
+    """Grok (xAI)：~/.grok/sessions/<url编码cwd>/<uuid>/chat_history.jsonl（每会话一个文件）。
+
+    - 目录结构两层：sessions/<URL编码cwd>/<UUID>/chat_history.jsonl；
+    - 只收集各 UUID session 目录下的 chat_history.jsonl（会话全文）；
+    - 不收集 events.jsonl / updates.jsonl / session_search.sqlite（避免重复会话）；
+    - 目录不存在/不可读 → 优雅返回空（绝不报错）。
+    """
+    out: list[AgentTool] = []
+    for base in _user_profile_dirs(home):
+        d = base / ".grok" / "sessions"
+        if not d.is_dir():
+            continue
+        files: list[Path] = []
+        try:
+            for cwd_dir in d.iterdir():
+                if not cwd_dir.is_dir():
+                    continue  # 跳过 session_search.sqlite 等非目录条目
+                # 扁平结构兜底：sessions/<cwd>/chat_history.jsonl
+                direct = cwd_dir / "chat_history.jsonl"
+                if direct.is_file():
+                    files.append(direct)
+                    continue
+                # 标准两层结构：sessions/<cwd>/<uuid>/chat_history.jsonl
+                try:
+                    for session_dir in cwd_dir.iterdir():
+                        if not session_dir.is_dir():
+                            continue
+                        f = session_dir / "chat_history.jsonl"
+                        if f.is_file():
+                            files.append(f)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+        files = _dedupe_paths(files)
+        files.sort(
+            key=lambda p: (p.stat().st_mtime if p.exists() else 0.0),
+            reverse=True,
+        )
+        files = files[:MAX_FILES_PER_DIR]
+        if files:
+            out.append(AgentTool("grok", d, files, "jsonl"))
+    return out
+
+
 def detect_agent_tools(home: Path | None = None) -> list[AgentTool]:
     """探测本机常见 agent 工具，返回按名称排序的 AgentTool 列表（只读）。
 
-    - 覆盖 CodeBuddy / Codex / Claude Code / Cursor / ChatGPT Desktop / Gemini；
+    - 覆盖 CodeBuddy / Codex / Claude Code / Cursor / ChatGPT Desktop / Gemini / Grok；
     - 路径不存在时优雅跳过；绝不修改任何 agent 工具文件；
     - `home` 参数用于测试/跨平台模拟：显式 USERPROFILE / APPDATA 环境变量优先。
     """
@@ -241,6 +289,7 @@ def detect_agent_tools(home: Path | None = None) -> list[AgentTool]:
     tools += _detect_cursor(home)
     tools += _detect_chatgpt(home)
     tools += _detect_gemini(home)
+    tools += _detect_grok(home)
 
     # 按 (名称, 解析后的 sessions_dir) 去重，保持稳定顺序
     seen: set[tuple[str, str]] = set()
