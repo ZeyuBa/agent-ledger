@@ -1,0 +1,37 @@
+request_id: algo-spec-20260809
+user_query_intent_len: 28
+entry_type: full_pipeline
+created_at: "2026-08-09T15:35:00+08:00"
+current_stage: 3
+stages:
+  stage_1:
+    status: completed
+    executor: software-architect
+    output_path: "stage1-final-draft.md"
+    output_format: md
+    completed_at: "2026-08-09T15:32:00+08:00"
+  stage_2:
+    status: completed
+    executor: doc-formatter
+    route: html
+    html_sub: template
+    genre: business-report
+    output_path: "stage2/formatted-算法说明书.html"
+    output_format: html
+    skills_invoked: ["design-token", "doc-typeset", "html-review"]
+    html_review_attempts: 1
+    fallback: false
+    completed_at: "2026-08-09T15:40:00+08:00"
+  stage_3:
+    status: completed
+    executor: doc-converter
+    input_format: html
+    skill_used: ["html-to-docx"]
+    output_path: "stage3/算法说明书.docx"
+    present_files_opened: true
+    fallback: false
+    fallback_reason: null
+    completed_at: "2026-08-09T15:42:00+08:00"
+consistency_check:
+  chain: "S1(architect) -> S2(formatter) -> S3(converter)"
+  final_deliverable: "stage3/算法说明书.docx"

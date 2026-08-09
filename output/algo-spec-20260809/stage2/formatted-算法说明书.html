@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="docx-page-size" content="A4">
+<title>产出台账系统（Agent Ledger）算法说明书</title>
+<style>
+/* ===== 页面模型：封面无页脚 + 正文页脚居中页码 ===== */
+@page {
+  @bottom-center { content: counter(page); }
+}
+@page cover {
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+
+/* ===== Design Tokens（business-modern 主题映射）===== */
+:root {
+  /* Typography */
+  --fs-h1: var(--typography-fontSize-h1, 20pt);
+  --fs-h2: var(--typography-fontSize-h2, 15pt);
+  --fs-h3: var(--typography-fontSize-h3, 12pt);
+  --fs-body: var(--typography-fontSize-body, 10.5pt);
+  --fs-small: var(--typography-fontSize-small, 9pt);
+  --fs-coverTitle: var(--typography-fontSize-coverTitle, 26pt);
+  --fs-coverCategory: var(--typography-fontSize-coverCategory, 13pt);
+  --fs-code: var(--typography-fontSize-body, 10.5pt);
+  --fs-codeblock: var(--typography-fontSize-small, 9pt);
+  --fs-formula: var(--typography-fontSize-body, 10pt);
+  --ff-heading: var(--typography-fontFamily-heading, "微软雅黑", "Microsoft YaHei", "PingFang SC");
+  --ff-body: var(--typography-fontFamily-body, "微软雅黑", "Microsoft YaHei", "PingFang SC");
+  --ff-mono: var(--typography-fontFamily-code, "Consolas", "Source Code Pro", monospace);
+  --lh-body: var(--typography-lineHeight-body, 1.6);
+  --lh-heading: var(--typography-lineHeight-title, 1.3);
+  --fw-heading: var(--typography-fontWeight-heading, 600);
+  --fw-normal: var(--typography-fontWeight-body, 400);
+  /* Color */
+  --color-primary: var(--color-primary, #1565C0);
+  --color-secondary: var(--color-secondary, #0288D1);
+  --color-accent: var(--color-accent, #00897B);
+  --color-text: var(--color-text, #212121);
+  --color-textSecondary: var(--color-textSecondary, #616161);
+  --color-heading: var(--color-heading, #1A237E);
+  --color-divider: var(--color-divider, #E0E0E0);
+  --color-surface: var(--color-surface, #F5F7FA);
+  --color-background: var(--color-background, #FFFFFF);
+  --color-stripe: var(--color-surface, #F5F7FA);
+  --color-summary-bg: var(--color-surface, #F5F7FA);
+  --color-summary-border: var(--color-primary, #1565C0);
+  --summary-border-width: 4px;
+  /* Spacing */
+  --spacing-paragraph: var(--spacing-paragraph, 0.75em);
+  --spacing-section: var(--spacing-section, 2.5em);
+  --spacing-block: var(--spacing-cardPadding, 1.5em);
+  --spacing-cover: 3.5em;
+  --spacing-cover-sub: 2em;
+  --spacing-toc-indent: 1.6em;
+  --spacing-h2-indent: 0.5em;
+  --spacing-list-indent: 1.8em;
+  --spacing-li: 0.3em;
+  --spacing-note: 0.8em 1em;
+  --spacing-code-pad: 0.05em 0.35em;
+  --spacing-codeblock: 0.9em 1em;
+  --spacing-formula: 0.7em 1em;
+  --spacing-caption: 0.4em;
+  --spacing-cell: 0.5em 0.7em;
+  --spacing-meta: 0.15em 1em;
+  --margin-page: var(--layout-marginTop, 2.5cm);
+  /* Layout */
+  --page-content-width: 15.6cm;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: var(--color-background); }
+body {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  background: var(--color-background);
+  max-width: var(--page-content-width);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* ===== 封面 ===== */
+.cover {
+  min-height: 55vh;
+  padding: var(--margin-page) 0;
+  text-align: center;
+}
+.cover-category {
+  font-size: var(--fs-coverCategory);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-secondary);
+  letter-spacing: 0.3em;
+  text-align: center;
+  margin-bottom: var(--spacing-cover-sub);
+}
+.cover-title {
+  font-size: var(--fs-coverTitle);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-heading);
+  line-height: var(--lh-heading);
+  text-align: center;
+  margin-bottom: var(--spacing-paragraph);
+}
+.cover-subtitle {
+  font-size: var(--fs-h3);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-normal);
+  color: var(--color-textSecondary);
+  text-align: center;
+  margin-bottom: var(--spacing-cover);
+}
+.cover-meta {
+  font-size: var(--fs-small);
+  color: var(--color-textSecondary);
+  text-align: center;
+  margin-left: auto;
+  margin-right: auto;
+  border: none;
+}
+.cover-meta td {
+  border: none;
+  color: var(--color-textSecondary);
+  padding: var(--spacing-meta);
+}
+.cover-meta-label { text-align: right; }
+.cover-meta-value { text-align: left; }
+
+/* ===== 目录 ===== */
+.doc-toc {
+  padding: var(--spacing-block) 0;
+  border-bottom: 1px solid var(--color-divider);
+  margin-bottom: var(--spacing-section);
+}
+.toc-title {
+  font-size: var(--fs-h2);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-heading);
+  text-align: left;
+  margin-bottom: var(--spacing-paragraph);
+}
+.toc-list {
+  padding-left: var(--spacing-toc-indent);
+  line-height: 2;
+}
+.toc-list li { font-size: var(--fs-body); }
+.toc-list a {
+  color: var(--color-primary);
+  text-decoration: none;
+}
+
+/* ===== 执行摘要 ===== */
+.executive-summary {
+  margin-bottom: var(--spacing-section);
+  padding: var(--spacing-block);
+  border-left: var(--summary-border-width) solid var(--color-summary-border);
+  background: var(--color-summary-bg);
+}
+.summary-header { margin-bottom: var(--spacing-paragraph); }
+.summary-header h2 {
+  font-size: var(--fs-h2);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-heading);
+  text-align: left;
+  margin-bottom: var(--spacing-li);
+}
+.summary-badge {
+  font-size: var(--fs-small);
+  color: var(--color-textSecondary);
+  font-style: italic;
+}
+.summary-body p {
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-align: justify;
+  margin-bottom: var(--spacing-paragraph);
+}
+.summary-body p:last-child { margin-bottom: 0; }
+.summary-body li { font-size: var(--fs-body); margin-bottom: var(--spacing-li); }
+
+/* ===== 正文 ===== */
+.report-body h2 {
+  font-size: var(--fs-h2);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-heading);
+  border-left: 4px solid var(--color-primary);
+  padding-left: var(--spacing-h2-indent);
+  margin-top: var(--spacing-section);
+  margin-bottom: var(--spacing-paragraph);
+  line-height: var(--lh-heading);
+  text-align: left;
+}
+.report-body h3 {
+  font-size: var(--fs-h3);
+  font-family: var(--ff-heading);
+  font-weight: var(--fw-heading);
+  color: var(--color-text);
+  margin-top: var(--spacing-block);
+  margin-bottom: var(--spacing-paragraph);
+  text-align: left;
+}
+.report-body p {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-align: justify;
+  margin-bottom: var(--spacing-paragraph);
+}
+.report-body ul, .report-body ol {
+  padding-left: var(--spacing-list-indent);
+  margin-bottom: var(--spacing-paragraph);
+  line-height: var(--lh-body);
+}
+.report-body li { font-size: var(--fs-body); margin-bottom: var(--spacing-li); }
+
+/* 引用块（说明/备注） */
+.note-box {
+  border-left: var(--summary-border-width) solid var(--color-summary-border);
+  background: var(--color-summary-bg);
+  padding: var(--spacing-note);
+  margin-bottom: var(--spacing-block);
+}
+.note-box p { margin-bottom: var(--spacing-li); }
+.note-box p:last-child { margin-bottom: 0; }
+
+/* 行内代码 */
+code {
+  font-family: var(--ff-mono);
+  font-size: var(--fs-code);
+  background: var(--color-surface);
+  padding: var(--spacing-code-pad);
+  border-radius: 3px;
+  color: var(--color-secondary);
+}
+
+/* 代码块（数据流图） */
+pre {
+  font-family: var(--ff-mono);
+  font-size: var(--fs-codeblock);
+  line-height: 1.45;
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-left: 4px solid var(--color-primary);
+  padding: var(--spacing-codeblock);
+  margin-bottom: var(--spacing-block);
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--color-text);
+}
+pre code {
+  background: transparent;
+  padding: 0;
+  font-size: inherit;
+  color: inherit;
+}
+
+/* 公式块 */
+.formula {
+  font-family: var(--ff-mono);
+  font-size: var(--fs-formula);
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  padding: var(--spacing-formula);
+  margin-bottom: var(--spacing-block);
+  color: var(--color-text);
+  text-align: left;
+}
+
+/* ===== 表格 ===== */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: var(--spacing-block);
+  font-size: var(--fs-small);
+}
+caption {
+  font-size: var(--fs-small);
+  color: var(--color-textSecondary);
+  text-align: left;
+  margin-bottom: var(--spacing-caption);
+  caption-side: top;
+}
+th {
+  background: var(--color-surface);
+  color: var(--color-heading);
+  font-weight: var(--fw-heading);
+  font-family: var(--ff-heading);
+  text-align: left;
+  padding: var(--spacing-cell);
+  border: 1px solid var(--color-divider);
+}
+td {
+  padding: var(--spacing-cell);
+  border: 1px solid var(--color-divider);
+  color: var(--color-text);
+  vertical-align: top;
+}
+tbody tr:nth-child(even) td { background: var(--color-stripe); }
+
+/* 重点数据高亮 */
+.data-emphasis {
+  color: var(--color-accent);
+  font-weight: var(--fw-heading);
+}
+</style>
+</head>
+<body>
+
+<!-- ==================== 封面 ==================== -->
+<section role="cover" class="cover">
+  <p class="cover-category" style="text-align: center;">投标技术方案 · 算法说明书</p>
+  <h1 class="cover-title" style="text-align: center;">产出台账系统（Agent Ledger）算法说明书</h1>
+  <p class="cover-subtitle" style="text-align: center;">多 AI 工具会话自动发现 · 任务聚类 · 智能检索 · 重复检测算法方案</p>
+  <table class="cover-meta" style="width:auto;border:none;">
+    <thead>
+      <tr><th style="border:none;background:transparent;padding:0;"></th><th style="border:none;background:transparent;padding:0;"></th></tr>
+    </thead>
+    <tbody>
+      <tr><td class="cover-meta-label" style="text-align:right;">系统版本</td><td class="cover-meta-value" style="text-align:left;">schema v5 · Python 3.10+</td></tr>
+      <tr><td class="cover-meta-label" style="text-align:right;">编制依据</td><td class="cover-meta-value" style="text-align:left;">系统实际代码实现（ledger 包）</td></tr>
+      <tr><td class="cover-meta-label" style="text-align:right;">文档性质</td><td class="cover-meta-value" style="text-align:left;">投标技术方案之算法技术正文</td></tr>
+      <tr><td class="cover-meta-label" style="text-align:right;">编制日期</td><td class="cover-meta-value" style="text-align:left;">2026 年 8 月</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ==================== 正文 ==================== -->
+<section role="body" data-page-restart="1">
+
+  <!-- 目录 -->
+  <nav class="doc-toc" aria-label="文档目录">
+    <p class="toc-title">目 录</p>
+    <ol class="toc-list">
+      <li><a href="#section-1">1. 系统概述</a></li>
+      <li><a href="#section-2">2. 总体技术架构</a></li>
+      <li><a href="#section-3">3. 核心算法设计</a></li>
+      <li><a href="#section-4">4. 关键参数配置表</a></li>
+      <li><a href="#section-5">5. 算法效果与性能指标</a></li>
+      <li><a href="#section-6">6. 技术创新点</a></li>
+      <li><a href="#section-7">7. 质量保障</a></li>
+      <li><a href="#section-8">8. 部署与运行环境</a></li>
+    </ol>
+  </nav>
+
+  <!-- 执行摘要 -->
+  <section class="executive-summary">
+    <div class="summary-header">
+      <h2>执行摘要</h2>
+      <span class="summary-badge">Executive Summary</span>
+    </div>
+    <div class="summary-body">
+      <p>产出台账系统（Agent Ledger）以"自动发现 → 多形态解析 → 任务聚类 → 智能检索 → 重复检测"为主线，将本机 7 类 AI 工具的会话与产出文件沉淀为可检索、可理解、可追溯的资产台账。系统核心算法指标如下：</p>
+      <ul>
+        <li><strong>跨工具覆盖</strong>：7 类工具（CodeBuddy / Codex / Claude Code / Cursor / ChatGPT / Gemini / Grok）、3 种文件格式、4 种 schema 形态统一解析，<code>UNIQUE(tool, session_id)</code> 幂等入库；</li>
+        <li><strong>中文友好检索</strong>：LIKE 中文子串主通道 + FTS5 英文加分 + 字段加权排序，口语化查询归一化；</li>
+        <li><strong>确定性重复检测</strong>：自实现 FNV-1a 64 位 SimHash 指纹，词元加权投票，阈值 0.8 提示"疑似跑过"；</li>
+        <li><strong>防御性净化</strong>：解析层 XML 注入剥离 + 意图层四级噪声过滤（停用词/评测词/用户模式/语料级 DF），杜绝系统注入污染任务标题；</li>
+        <li><strong>工程验证</strong>：231 项自动化测试通过，真实数据 118 会话 / 488 文件全部正确解析。</li>
+      </ul>
+    </div>
+  </section>
+
+  <div class="note-box">
+    <p>&nbsp;&nbsp;本文件为投标技术方案之算法技术正文，内容均与系统实际代码实现一致（Python 包 <code>ledger</code>，schema v5）。</p>
+  </div>
+
+  <!-- 1. 系统概述 -->
+  <h2 id="section-1">1. 系统概述</h2>
+  <p>本章阐述系统建设目标、系统定位与核心能力，明确算法方案所服务的业务目标与交付边界。</p>
+
+  <h3>1.1 建设目标</h3>
+  <p>产出台账系统（Agent Ledger）面向"使用 AI 编码/对话工具进行日常开发与数据处理"的个人与团队，解决多 AI 工具产出物"找不到、看不懂、重复劳动、目录被污染"四类痛点。系统以<strong>自动发现 → 多形态解析 → 任务聚类 → 智能检索 → 重复检测</strong>为主线，将本机 AI 工具（CodeBuddy、Codex、Claude Code、Cursor、ChatGPT Desktop、Gemini、Grok）的会话与产出文件自动沉淀为可检索、可理解、可追溯的资产台账。</p>
+
+  <h3>1.2 系统定位</h3>
+  <ul>
+    <li><strong>本地优先、零侵入</strong>：全部数据存储在本地 SQLite（<code>~/.ledger/ledger.db</code>），扫描只读，不移动、不删除任何 AI 工具文件；归档是唯一移动文件操作且需显式触发。</li>
+    <li><strong>跨工具统一视图</strong>：以"一次对话（session）"为统一一等实体，将 7 类工具的异构会话文件归一为统一数据模型。</li>
+    <li><strong>中文友好</strong>：检索以 LIKE 中文子串为主通道，规避 FTS5 对中文分词不友好的短板。</li>
+  </ul>
+
+  <h3>1.3 核心能力</h3>
+  <table>
+    <thead><tr><th style="width:20%;">能力</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>自动发现</td><td>探测本机 7 类 AI 工具会话目录，自动识别并登记工作目录</td></tr>
+      <tr><td>多形态解析</td><td>解析 4 种会话形态（Claude Code / OpenAI-CodeBuddy / Codex rollout / Grok），提取用户意图与涉及文件</td></tr>
+      <tr><td>任务聚类</td><td>以 session 为权威信号，跨文件、跨目录保守聚合为"一次任务"，弱信号产出保持未归类</td></tr>
+      <tr><td>智能检索</td><td>口语化查询归一化 + LIKE/FTS5 组合检索 + 字段加权排序</td></tr>
+      <tr><td>重复检测</td><td>SimHash 64 位指纹比对，检索时提示"疑似跑过"的历史任务</td></tr>
+    </tbody>
+  </table>
+
+  <!-- 2. 总体技术架构 -->
+  <h2 id="section-2">2. 总体技术架构</h2>
+  <p>本章描述系统模块组成与数据流水线，为后续各核心算法提供整体上下文。</p>
+
+  <h3>2.1 模块组成</h3>
+  <p>系统按数据流水线组织为 7 个核心模块（均位于 <code>ledger/ledger/</code> 包内）：</p>
+  <table>
+    <thead><tr><th style="width:16%;">模块</th><th style="width:30%;">文件</th><th>职责</th></tr></thead>
+    <tbody>
+      <tr><td>工具探测</td><td><code>agent_detect.py</code></td><td>多工具会话路径探测、限量与排序</td></tr>
+      <tr><td>会话解析</td><td><code>session_parser.py</code></td><td>多形态会话解析、意图提取与净化</td></tr>
+      <tr><td>会话存储</td><td><code>session_store.py</code> / <code>db.py</code></td><td>sessions 表幂等入库、文件-会话关联回填、schema 迁移</td></tr>
+      <tr><td>意图注入</td><td><code>link_sessions.py</code></td><td>按 session 维度将意图词写回 <code>files.source_hint</code></td></tr>
+      <tr><td>文件索引</td><td><code>scanner.py</code> / <code>fingerprint.py</code></td><td>指纹增量扫描、规则摘要、AI 产出启发式标记</td></tr>
+      <tr><td>任务聚类</td><td><code>clustering.py</code></td><td>session 主信号聚类、多信号打分、跨会话合并</td></tr>
+      <tr><td>相似与检索</td><td><code>similarity.py</code> / <code>search.py</code></td><td>SimHash 指纹、Jaccard/前缀相似、组合检索、重复检测</td></tr>
+    </tbody>
+  </table>
+
+  <h3>2.2 数据流</h3>
+<pre><code>[本机 AI 工具会话文件]
+        │ ① 只读探测（7 工具路径枚举，限量 300/目录，mtime 倒序）
+        ▼
+[探测结果 AgentTool] ──② 多形态解析──▶ [SessionRecord（统一会话模型）]
+        │                                        │ ③ 意图提取与净化
+        │                                        ▼
+        │                              [意图词 intents + 涉及文件 files]
+        │                                        │ ④ 幂等入库（UNIQUE(tool, session_id)）
+        ▼                                        ▼
+[受管目录 dirs] ◀──cwd 自动登记──   [sessions 表]
+        │                                        │ ⑤ 扫描索引（指纹增量 + 规则摘要）
+        ▼                                        ▼
+[files 表（含 ai_likely / source_hint）] ◀──⑥ 保守关联 files.session_id──┘
+        │
+        ▼ ⑦ 任务聚类（session 主信号 → 跨会话合并(默认关) → 无 session 兜底）
+[tasks 表（自动任务时间线）]
+        │
+        ▼ ⑧ 组合检索 + SimHash 重复检测（"这活是不是跑过"）
+[检索结果 / 疑似重复提示]</code></pre>
+  <p>关键设计约束：扫描后先对新增文件做<strong>保守</strong> session 关联（三重校验，见 3.2.4），再以 session 为单元聚类；人工操作（任务合并/拆分/改名）是唯一"高权限"路径，自动聚类绝不覆盖人工结果。</p>
+
+  <!-- 3. 核心算法设计 -->
+  <h2 id="section-3">3. 核心算法设计</h2>
+  <p>本章为算法说明书核心章节，逐一给出探测、解析、意图净化、聚类、相似度、检索与重复检测 7 类算法的原理、数学模型、流程、关键参数与复杂度。</p>
+
+  <h3>3.1 多工具会话探测算法</h3>
+  <p><strong>原理</strong>：针对各 AI 工具在 macOS/Unix 与 Windows 下的会话存储约定，枚举候选路径；目录不存在或不可读时优雅跳过（返回空列表，绝不报错），实现跨平台只读探测。</p>
+  <p><strong>路径策略</strong>（7 类工具、每工具最多 3 条候选路径）：</p>
+  <table>
+    <thead><tr><th style="width:16%;">工具</th><th>探测路径（macOS/Unix 与 Windows 双分支）</th></tr></thead>
+    <tbody>
+      <tr><td>CodeBuddy</td><td><code>~/.codebuddy/sessions</code>（json 元数据）、<code>~/.codebuddy/projects</code>（jsonl 全文）、<code>~/.codebuddy/history.jsonl</code></td></tr>
+      <tr><td>Codex</td><td><code>~/.codex/sessions</code>、<code>~/.codex/history</code>（jsonl rollouts）</td></tr>
+      <tr><td>Claude Code</td><td><code>~/.claude/projects/**/*.jsonl</code>（每会话一文件）</td></tr>
+      <tr><td>Cursor</td><td><code>~/.cursor</code>、<code>~/Library/Application Support/Cursor</code>（Windows <code>%APPDATA%\Cursor</code>）</td></tr>
+      <tr><td>ChatGPT</td><td><code>~/Library/Application Support/OpenAI</code>（Windows <code>%APPDATA%\OpenAI</code>，优先 conversations 子目录）</td></tr>
+      <tr><td>Gemini</td><td><code>~/.gemini</code>、<code>~/.config/gemini</code>（Windows <code>%APPDATA%\Gemini</code>）</td></tr>
+      <tr><td>Grok</td><td><code>~/.grok/sessions/&lt;URL编码cwd&gt;/&lt;uuid&gt;/chat_history.jsonl</code>（两层结构，含扁平兜底）</td></tr>
+    </tbody>
+  </table>
+  <p><strong>算法流程</strong>：</p>
+  <ol>
+    <li>构造候选目录（<code>USERPROFILE</code>/<code>APPDATA</code> 环境变量优先，<code>Path.home()</code> 兜底，解析绝对路径去重）；</li>
+    <li>按扩展名模式收集文件（支持递归），去重；</li>
+    <li><strong>按修改时间（mtime）倒序排序</strong>——最新会话优先，保证最活跃会话进入处理队列；</li>
+    <li>截取前 <code>MAX_FILES_PER_DIR = 300</code> 个文件（防止海量历史拖慢 CLI）；</li>
+    <li>按（工具名, 目录绝对路径）去重并稳定排序输出。</li>
+  </ol>
+  <p><strong>特例处理</strong>：Grok 目录结构为两层（<code>sessions/&lt;编码cwd&gt;/&lt;uuid&gt;/</code>），只收集 <code>chat_history.jsonl</code>，跳过 <code>events.jsonl</code>、<code>updates.jsonl</code>、<code>session_search.sqlite</code> 等避免重复会话；cwd 由目录名 URL 解码获得。</p>
+  <p><strong>复杂度</strong>：单目录文件收集 O(F)，排序 O(F log F)，F ≤ 300；整体开销与工具安装数量成正比，毫秒级。</p>
+
+  <h3>3.2 多形态会话解析算法</h3>
+  <p><strong>原理</strong>：7 类工具会话文件存在 3 种物理格式（json 元数据 / jsonl 会话全文 / codebuddy_history 输入历史），jsonl 内又存在 4 种 schema 形态。解析器对每一行 JSON 执行<strong>形态识别 + 字段映射</strong>，统一输出 <code>SessionRecord</code>（tool / session_id / cwd / started_at / ended_at / prompts / files / raw_text）。</p>
+  <p><strong>四种形态识别规则</strong>：</p>
+  <table>
+    <thead><tr><th style="width:10%;">形态</th><th style="width:20%;">来源工具</th><th style="width:26%;">识别特征</th><th>字段映射要点</th></tr></thead>
+    <tbody>
+      <tr><td>A</td><td>Claude Code</td><td>行含 <code>type</code> 与 <code>message</code> 对象</td><td><code>message.content</code>（字符串或 text/tool_use 块列表）→ prompts/files；<code>cwd</code> 行级</td></tr>
+      <tr><td>B</td><td>OpenAI / CodeBuddy</td><td>行含 <code>role</code> 且 <code>content</code> 为块列表</td><td><code>content[]</code> 中 <code>input_text</code>/<code>text</code> → prompts；<code>tool_use</code> → files</td></tr>
+      <tr><td>C</td><td>Codex rollout</td><td>行 <code>type=response_item</code>/<code>session_meta</code>，含 <code>payload</code></td><td><code>payload.type=message</code> → prompts；<code>function_call</code>/<code>custom_tool_call</code> → files（file_path/notebook_path/path）；<code>session_meta</code> → cwd/session_id</td></tr>
+      <tr><td>D</td><td>Grok</td><td>行 <code>type=user/assistant</code> 且含 <code>content</code> 列表或 <code>tool_calls</code></td><td>user 文本块 → prompts；<code>&lt;user_query&gt;…&lt;/user_query&gt;</code> 剥壳保留真实查询；<code>tool_calls.arguments</code> 解析 → files；session_id 回退 UUID 目录名，cwd 由目录名 URL 解码</td></tr>
+    </tbody>
+  </table>
+  <p><strong>关键参数</strong>：</p>
+  <ul>
+    <li><code>raw_text</code> 采样上限 2000 行 / 100,000 字符（防内存膨胀）；</li>
+    <li><code>started_at</code>/<code>ended_at</code> 取文件内全部时间戳的最小/最大值；</li>
+    <li>session_id 确定优先级：行内 <code>sessionId</code> → 文件内首个 sessionId（如 Codex rollout）→ 工具特定兜底（Grok 用 UUID 目录名，其余用文件名）；</li>
+    <li>单行 JSON 损坏跳过不中断；单文件解析失败返回空列表，绝不中断整条链路。</li>
+  </ul>
+  <p><strong>3.2.4 文件-会话保守关联（回填）</strong>：对无 session 归属的存量/新索引文件，采用三重校验：</p>
+  <ol>
+    <li>文件路径位于 session.cwd 目录子树内；</li>
+    <li>文件 mtime ∈ [started_at − window, ended_at + window]（window 默认 120 分钟）；</li>
+    <li>文件名命中该会话 tool_use 涉及的 <code>file_path</code> 文件名，<strong>或</strong>该 cwd 下仅有此唯一 session（无歧义归属）；显式回填时另允许 <code>source_hint</code> 含意图词。</li>
+  </ol>
+
+  <h3>3.3 意图提取与净化算法</h3>
+  <p><strong>原理</strong>：从会话 prompts 中提取任务意图关键词，作为任务标题与检索的 <code>source_hint</code>。采用"规则分词 + 四级噪声过滤 + 语料级文档频率过滤"的零依赖方案，不引入第三方分词库。</p>
+  <p><strong>分词规则</strong>：英文词元 <code>[A-Za-z0-9][A-Za-z0-9_\-]{1,}</code>（小写，长度 ≥ 2）；中文采用<strong>相邻二字二元组</strong>（相邻 CJK 字符两两组合）。过滤停用词后保留业务词。</p>
+  <p><strong>四级噪声过滤</strong>：</p>
+  <ol>
+    <li><strong>静态停用词</strong>：中文停用词表（的/了/和/请/帮/把…）+ 英文停用词表（the/a/please/help…）；单字功能词表（把/用/对/让…）用于剔除中文二元组中的切分噪声（如"把抖"中的"把"）；</li>
+    <li><strong>评测/环境噪声词</strong> <code>_EVAL_NOISE_EN</code>（answer/bad/good/confirmation/completion/evidence/treat 等与已知注入模板强关联的词）；</li>
+    <li><strong>用户模式匹配</strong>：用户名模式 <code>^[a-z][a-z0-9]*-[a-z0-9]+$</code>（如 a1-6）、日期模式 <code>^\d{4}-\d{2}-\d{2}$</code>（如 2026-07-12）；</li>
+    <li><strong>语料级文档频率（DF）过滤</strong>（核心）：统计每个词出现在多少条 session 记录中（同记录多次只计 1 次），满足"出现在 ≥ 60% 的 session <strong>且</strong> 出现 ≥ 3 条记录"的<strong>英文</strong>词判定为环境/评测噪声滤除；中文业务词（抖音/清洗/订单）绝不误滤；<code>_PROTECTED_EN</code> 保护词表（codex/browser/python/docker 等 60+ 有信息量英文词）即使高频也保留；小语料保护：同时要求占比与绝对条数双条件，避免 1~2 条记录时全部误滤。</li>
+  </ol>
+  <p><strong>注入内容防御性清洗</strong>（解析层主修复）：AI 工具会把系统注入（Codex 的 <code>&lt;skill&gt;</code> SKILL.md 全文、<code>&lt;INSTRUCTIONS&gt;</code> AGENTS.md 指令、<code>&lt;environment_context&gt;</code> 环境快照、CodeBuddy 的 <code>&lt;system-reminder&gt;</code>、Grok 的 <code>&lt;user_info&gt;</code>/<code>&lt;git_status&gt;</code> 等）收进 role=user 消息。清洗策略：</p>
+  <ul>
+    <li><code>_strip_xml_blocks</code>：剥离开头<strong>完整闭合</strong>的 XML 注入块（19 种注入前缀），块后的真实用户内容保留（"## My request for Codex:…" 不被误删）；容器标签 <code>&lt;user_query&gt;</code> 剥壳保留内部内容；</li>
+    <li><code>_clean_injected_prompt</code>：依次执行 XML 块剥离 → 注入前缀/元数据头（<code># AGENTS.md instructions</code>、<code># Response annotations</code>）整条跳过 → <code>[$skill:name](path)</code> 引用链接剥除（链接后真实内容保留）。</li>
+  </ul>
+  <p><strong>标题生成优先级</strong>（聚类时）：意图词（经 <code>clean_intent_string</code> 防御过滤）→ summary 中 ≥ 3 字中文短语锚点（避免裸二元组如"售订/单清"）→ 相邻中文二元组合并（售订+订单 → 售订单）→ 回退聚合主题（标签众数 → summary 中文关键词 → 文件名主题 → 目录名兜底）。标题截断 40 字符。</p>
+
+  <h3>3.4 任务聚类算法</h3>
+  <p><strong>原理</strong>：以 session 为权威信号（同一次对话的产出天然属于同一任务），辅以多信号相似度打分处理跨目录/跨 session 场景；弱信号产出保持未归类（绝不硬凑）。</p>
+  <p><strong>3.4.1 session 主信号（<code>cluster_by_session</code>）</strong>：按 session 分组，同 session 产出文件直接同簇——不受时间窗/相似度限制（session 自身时间跨度即边界），单文件 session 也建任务。<strong>建任务门槛</strong>：组内任一文件满足强信号资格（<code>ai_likely=1</code> 或含非泛化信号词），<strong>或</strong>该 session 意图词非空；不满足的 session 保持未归类。</p>
+  <p><strong>3.4.2 多信号加权打分（<code>_signal_score</code>）</strong>：</p>
+  <div class="formula">score(a,b) = w_name · name_prefix_sim(a,b) + w_kw · keyword_jaccard(a,b) + w_emb · embed_sim(a,b)</div>
+  <ul>
+    <li><code>name_prefix_sim</code>：两文件名（忽略扩展名、小写）最长公共前缀长度 / 较长文件名长度；</li>
+    <li><code>keyword_jaccard</code>：标签 + summary 中文关键词（去泛词）的集合 Jaccard 相似度，任一侧为空返回 0；</li>
+    <li><code>embed_sim</code>：语义信号，默认权重 0（接口预留，未配置恒为 0）；</li>
+    <li>默认权重：<code>w_name = 0.5</code>、<code>w_kw = 0.5</code>、<code>w_emb = 0.0</code>（S06 成效校准：命名前缀权重由 0.3 调至 0.5，跨类型文件 output_v1.csv ↔ output_v3.xlsx 靠命名前缀聚合）。</li>
+  </ul>
+  <p><strong>3.4.3 同目录强信号（<code>_cluster_window</code>）</strong>：兜底路径中，若候选文件与簇内文件<strong>同受管目录（dir_id 相同）且 mtime 时间差在窗口内</strong>，则作为强信号<strong>直接并入</strong>（得分 = 1.0 + 信号分，压过任何跨目录信号，不受 <code>min_similarity</code> 限制）；跨目录聚合仍须 <code>score ≥ min_similarity = 0.55</code>（原 0.35 过松，会把共享字段词的异构任务桥接）。</p>
+  <p><strong>3.4.4 跨 session 合并（<code>merge_sessions_cross</code>，默认关闭）</strong>：不同 session（即使同 workdir）默认不自动合并；仅当 <code>session_merge_enabled = true</code> 时，对自动任务按开始时间排序，相邻任务对满足「时间间隔 ≤ window（120 分钟）<strong>且</strong>意图词 Jaccard ≥ <code>session_merge_similarity = 0.35</code>」时后者并入前者。高权限合并路径交给人工 <code>taskops.merge_tasks</code>。</p>
+  <p><strong>3.4.5 无 session 兜底（<code>cluster_fallback</code>）</strong>：对 <code>session_id IS NULL</code> 的存量文件，先过滤无信号杂项，再按全局时间窗分组（链式，与窗内最后文件时间差 ≤ window），窗内执行贪心聚合；<strong>单文件簇视为弱信号不建任务</strong>。</p>
+  <p><strong>复杂度</strong>：session 主信号 O(N log N)（N 为文件数，按 session/mtime 排序）；兜底贪心 O(N·K)（K 为簇数，实际任务数小，可忽略）；跨 session 合并 O(M²) 最坏（M 为自动任务数，实测 M ≤ 几十）。</p>
+
+  <h3>3.5 内容相似度与 SimHash 指纹算法</h3>
+  <p><strong>原理</strong>：为任务标题/查询文本生成确定性 64 位指纹，用于重复任务检测。哈希采用自实现 <strong>FNV-1a 64 位</strong>（不使用 Python 内置 <code>hash()</code>——其对 str 有随机盐，跨进程不稳定，无法在测试与真实检索间复现）。</p>
+  <p><strong>3.5.1 FNV-1a 64 位哈希</strong>：</p>
+  <div class="formula">h = 0xCBF29CE484222325（偏移基址）<br>对每个字节 b：h = (h XOR b) · 0x100000001B3（质数） mod 2^64</div>
+  <p><strong>3.5.2 加权投票降维</strong>（SimHash 核心）：对文本分词（ASCII 词 + 中文相邻二字二元组 + 中文单字，<strong>不过滤停用词</strong>——加权投票对噪声天然鲁棒），每个词元按权重投票到 64 个位：</p>
+  <div class="formula">词元权重 w(tok) = 2（长度 ≥ 2 的内容词：中文二元组/英文词）<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;1（中文单字：多为功能字，噪声）<br>对第 i 位：hash(tok) 该位为 1 → weights[i] += w，否则 weights[i] −= w<br>最终指纹：weights[i] &gt; 0 → 该位取 1（共 64 位，输出 16 位十六进制）</div>
+  <p>权重差让真实内容词主导指纹、弱化口语填充字，修复"改写同义任务标题相似度卡在阈值下"的假阴性（验收样例 <span class="data-emphasis">0.797 → 0.812</span>）。</p>
+  <p><strong>3.5.3 指纹相似度</strong>：<code>simhash_similarity(a,b) = 1 − 汉明距离 / 64</code>。相似文本指纹大部分位一致，相似度趋近 1；无关文本位随机，相似度趋近 0.5。</p>
+  <p><strong>边界处理</strong>：空文本/纯空白 → 全 0 指纹；无词元但有内容（如纯标点"!!!"）→ 退化为对原文的确定性 FNV-1a 哈希，避免不同噪声串共用全 0 指纹导致相似度误判为 1.0。</p>
+  <p><strong>阈值选择依据</strong>：重复检测阈值 <code>SIMHASH_SIM_THRESHOLD = 0.8</code>——要求指纹至少 80% 的位一致才判定"疑似同一任务"。依据：(1) 同义改写文本实测相似度 &gt; 0.8，无关文本 &lt; 0.7，0.8 处于显著间隔带；(2) 0.797 → 0.812 的验收样例证明加权投票后同义改写稳定越阈；(3) 任务标题为短文本，64 位指纹对少量词差异敏感，0.8 兼顾召回与精度。</p>
+  <p><strong>复杂度</strong>：单文本 O(T·64)（T 为词元数），任务量级几十~几百，全量计算可接受。</p>
+
+  <h3>3.6 组合检索算法</h3>
+  <p><strong>原理</strong>：FTS5 的 <code>unicode61</code> 分词对中文不友好（整句被当作一个 token），因此检索采用 <strong>LIKE 中文子串主通道 + FTS5 英文加分 + 字段加权排序</strong> 的组合策略。</p>
+  <p><strong>3.6.1 查询归一化（<code>_normalize_query</code>）</strong>：按序剔除 15 种口语填充词（"上次那个/帮我找一下/有没有/的结果…"，先长后短避免残留）→ 去掉助词"的" → 压缩空白 → 去除句尾语气词（了吗呢吧啊）；空结果回退原文。</p>
+  <p><strong>3.6.2 双通道召回</strong>：</p>
+  <ul>
+    <li><strong>LIKE 主通道</strong>：将查询拆为"整体 + 空白/标点分词"若干词（长度 ≥ 2），对 <code>path/name/summary/detail/tags/source_hint</code> 六字段做子串匹配——中文业务词与仅存在于会话的意图词（source_hint）均可命中；</li>
+    <li><strong>FTS5 加分通道</strong>：提取查询中 ASCII 词元（长度 ≥ 2，最多 8 个），构造 <code>"tok1" OR "tok2"…</code> MATCH 表达式，命中文件基础加分 8.0（用 bm25 排序取候选）。</li>
+  </ul>
+  <p><strong>3.6.3 字段加权排序</strong>：</p>
+  <table>
+    <thead><tr><th>字段</th><th>name</th><th>summary</th><th>tags</th><th>source_hint</th><th>path</th><th>detail</th></tr></thead>
+    <tbody><tr><td>权重</td><td><span class="data-emphasis">5</span></td><td><span class="data-emphasis">4</span></td><td>3</td><td>2</td><td>2</td><td>1</td></tr></tbody>
+  </table>
+  <p>每个 LIKE 词在命中字段上累加字段权重作为文件得分；两通道得分合并，取 top N（默认 30，每通道候选上限 limit×4 防漏）。得分即"命中字段越多/越靠前分数越高"，名称为最权威命中信号。</p>
+  <p><strong>语义检索预留</strong>：<code>semantic=True</code> 且 embedding 未配置时，返回关键词结果并标注 <code>semantic='unavailable'</code>，绝不报错。</p>
+  <p><strong>复杂度</strong>：LIKE 全表扫描 O(N)（N 为文件数，本地单机 SQLite 毫秒级）；FTS5 索引检索 O(log N)。对本地台账规模（数百至数万文件）可接受。</p>
+
+  <h3>3.7 重复任务检测算法</h3>
+  <p><strong>原理</strong>：检索时对查询与历史任务标题计算 SimHash 指纹相似度，相似度 ≥ <code>SIMHASH_SIM_THRESHOLD = 0.8</code> 的历史任务纳入"疑似跑过"提示，帮助用户避免重复劳动。</p>
+  <p><strong>判定流程</strong>（<code>find_related_tasks</code> / <code>find_suspected_duplicates</code>）：</p>
+  <ol>
+    <li>查询归一化后，对全部历史任务（按 started_at 倒序）逐一计算：
+      <ul>
+        <li><strong>LIKE 命中</strong>：标题或目录路径含查询子串 → <code>match_type='like'</code>（主通道，优先展示）；</li>
+        <li><strong>SimHash 命中</strong>：无 LIKE 命中但 <code>simhash_similarity(查询, 标题) ≥ 0.8</code> → <code>match_type='simhash'</code>（辅助通道，按相似度降序）；</li>
+      </ul>
+    </li>
+    <li>LIKE 命中按时间倒序、SimHash 命中按相似度降序合并，取前 5 条提示；</li>
+    <li><code>find_suspected_duplicates</code> 仅返回 SimHash 命中的疑似重复项（提示更聚焦）。</li>
+  </ol>
+  <p><strong>复杂度</strong>：O(M·T·64)，M 为任务数（几十~几百），每次检索全量计算可接受。</p>
+
+  <!-- 4. 关键参数配置表 -->
+  <h2 id="section-4">4. 关键参数配置表</h2>
+  <p>以下参数均取自代码默认值（<code>ledger/config.py</code>、<code>agent_detect.py</code>、<code>search.py</code>、<code>similarity.py</code>、<code>session_parser.py</code> 等）：</p>
+  <table>
+    <thead><tr><th style="width:34%;">参数</th><th style="width:18%;">值</th><th style="width:12%;">作用域</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>MAX_FILES_PER_DIR</td><td>300</td><td>探测</td><td>每工具目录最多收集的会话文件数</td></tr>
+      <tr><td>会话文件排序</td><td>mtime 倒序</td><td>探测</td><td>最新会话优先</td></tr>
+      <tr><td>raw_text 采样上限</td><td>2000 行 / 100,000 字符</td><td>解析</td><td>防内存膨胀</td></tr>
+      <tr><td>DF 过滤占比阈值</td><td>0.6（60%）</td><td>意图</td><td>超过该比例 session 的英文词判为噪声</td></tr>
+      <tr><td>DF 过滤最小条数</td><td>3</td><td>意图</td><td>小语料保护</td></tr>
+      <tr><td>意图词 top_n</td><td>6</td><td>意图</td><td>每 session 保留意图词数</td></tr>
+      <tr><td>source_hint 词数上限</td><td>12</td><td>注入</td><td>防 source_hint 膨胀</td></tr>
+      <tr><td>cluster.window_minutes</td><td>120</td><td>聚类</td><td>时间窗</td></tr>
+      <tr><td>cluster.min_similarity</td><td>0.55</td><td>聚类</td><td>跨目录合并阈值</td></tr>
+      <tr><td>name_prefix / keyword / embed 权重</td><td>0.5 / 0.5 / 0.0</td><td>聚类</td><td>多信号权重</td></tr>
+      <tr><td>same_dir_strong</td><td>True</td><td>聚类</td><td>同目录强信号直接同簇</td></tr>
+      <tr><td>session_merge_enabled</td><td>False</td><td>聚类</td><td>跨 session 自动合并默认关闭</td></tr>
+      <tr><td>session_merge_similarity</td><td>0.35</td><td>聚类</td><td>跨 session 意图词 Jaccard 阈值</td></tr>
+      <tr><td>任务标题长度上限</td><td>40 字符</td><td>聚类</td><td>标题/目标截断</td></tr>
+      <tr><td>SIMHASH_SIM_THRESHOLD</td><td>0.8</td><td>重复检测</td><td>指纹相似度阈值</td></tr>
+      <tr><td>指纹位数 / 词元权重</td><td>64 / 2·1</td><td>相似度</td><td>FNV-1a 加权投票</td></tr>
+      <tr><td>FIELD_WEIGHT</td><td>name5/summary4/tags3/source_hint2/path2/detail1</td><td>检索</td><td>字段加权</td></tr>
+      <tr><td>FTS5 命中基础分</td><td>8.0</td><td>检索</td><td>英文加分通道</td></tr>
+      <tr><td>检索结果上限 / 候选倍数</td><td>30 / limit×4</td><td>检索</td><td>每通道候选上限</td></tr>
+      <tr><td>MAX_CONTENT_SIZE / MAX_INDEX_SIZE</td><td>100MB / 2GB</td><td>扫描</td><td>超限不读内容/不登记</td></tr>
+      <tr><td>文件指纹采样</td><td>sha1(前 8KB+size+mtime)</td><td>扫描</td><td>三者全等才判未变</td></tr>
+      <tr><td>扫描跳过目录</td><td>23 类（.git/node_modules/venv…）</td><td>扫描</td><td>与配置中心统一</td></tr>
+      <tr><td>sessions 幂等键</td><td>UNIQUE(tool, session_id)</td><td>存储</td><td>同会话只入库一次</td></tr>
+      <tr><td>关联时间窗</td><td>±120 分钟</td><td>回填</td><td>[started−w, ended+w]</td></tr>
+    </tbody>
+  </table>
+
+  <!-- 5. 算法效果与性能指标 -->
+  <h2 id="section-5">5. 算法效果与性能指标</h2>
+  <p>本章以真实演示数据与测试覆盖，量化算法方案的实际效果、检索准确率与复杂度表现。</p>
+
+  <h3>5.1 真实数据效果（演示库 demo.db，schema v5）</h3>
+  <table>
+    <thead><tr><th style="width:40%;">指标</th><th>数值</th></tr></thead>
+    <tbody>
+      <tr><td>已入库会话总数</td><td><span class="data-emphasis">118</span>（Codex 85 / Grok 24 / CodeBuddy 8 / ChatGPT 1）</td></tr>
+      <tr><td>索引文件总数</td><td><span class="data-emphasis">488</span></td></tr>
+      <tr><td>自动任务数</td><td>14（全部 kind='auto'）</td></tr>
+      <tr><td>已关联 session 的文件</td><td>224（文件-会话关联率 45.9%）</td></tr>
+      <tr><td>AI 产出标记文件</td><td>148（ai_likely=1，启发式仅标记不过滤）</td></tr>
+    </tbody>
+  </table>
+  <p>效果验证：24 个 Grok 会话、85 个 Codex rollout 全部正确解析入库；Grok 的 <code>&lt;user_query&gt;</code> 剥壳与 URL 编码 cwd 解码、Codex 的 <code>response_item/session_meta</code> 多 schema 提取均通过专项测试；Codex 系统注入清洗后任务标题恢复为真实意图词（历史污染样例 <code>app;action;string;confirmation</code> 不再出现）。</p>
+
+  <h3>5.2 检索准确率</h3>
+  <ul>
+    <li>中文查询 <code>抖音数据清洗</code>：命中文件在 name(5) + summary(4) 双字段命中，得分 ≥ 9 排首位；</li>
+    <li>口语查询 <code>上次那个抖音数据清洗的结果</code>：归一化后等价于 <code>抖音数据清洗</code>，正确命中；</li>
+    <li>英文查询 <code>report</code>：FTS5 通道命中 <code>report_analysis.md</code>；</li>
+    <li>SimHash 重复检测：同义改写标题相似度 &gt; 0.8 命中，无关标题 &lt; 0.7 不命中，判别间隔清晰（<code>test_similarity.py</code> 覆盖）。</li>
+  </ul>
+
+  <h3>5.3 测试覆盖</h3>
+  <ul>
+    <li>自动化测试 <strong><span class="data-emphasis">231 项通过</span>、3 项跳过</strong>（234 项收集），覆盖：探测/解析/意图净化/聚类/相似度/检索/存储/归档/Web 全链路；</li>
+    <li>QA 场景驱动测试（<code>test_qa_session_scenarios.py</code>）：单 session 跨多 workdir、无产出 session、老库迁移、坏 JSON 行容错、中文路径/GBK 编码、海量 session 限量保护、归档后 session 关系保持等 18 类场景；</li>
+    <li>防回归专项：Codex 注入污染（<code>test_codex_injection.py</code>）、SimHash 跨进程确定性、FTS 触发器空转验证。</li>
+  </ul>
+
+  <h3>5.4 复杂度总览</h3>
+  <table>
+    <thead><tr><th style="width:24%;">算法</th><th style="width:32%;">时间复杂度</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>工具探测</td><td>O(F log F)，F ≤ 300</td><td>单目录毫秒级</td></tr>
+      <tr><td>会话解析</td><td>O(L)，L=行数</td><td>单文件线性扫描</td></tr>
+      <tr><td>意图提取</td><td>O(P·T)</td><td>逐 prompt 分词计数</td></tr>
+      <tr><td>任务聚类</td><td>O(N log N) + O(N·K)</td><td>N 文件数，K 簇数</td></tr>
+      <tr><td>SimHash 指纹</td><td>O(T·64)</td><td>常数级位运算</td></tr>
+      <tr><td>组合检索</td><td>O(N) LIKE + O(log N) FTS</td><td>本地 SQLite 毫秒级</td></tr>
+      <tr><td>重复检测</td><td>O(M·T·64)</td><td>M 任务数（几十~几百）</td></tr>
+    </tbody>
+  </table>
+  <p>总体结论：系统任务/文件量级为本地个人规模（数百~数万），全部算法在单机毫秒~秒级完成；对全量任务检索重复项采用 O(n) 全量计算策略，n 为任务数（小），可接受且实现简单、结果确定。</p>
+
+  <!-- 6. 技术创新点 -->
+  <h2 id="section-6">6. 技术创新点</h2>
+  <ol>
+    <li><strong>跨工具统一会话模型</strong>：7 类 AI 工具、3 种文件格式、4 种 schema 形态归一为统一 <code>SessionRecord</code>/sessions 表模型，<code>UNIQUE(tool, session_id)</code> 天然幂等，重复扫描不产生脏数据。</li>
+    <li><strong>中文友好检索</strong>：规避 FTS5 中文分词短板，以 LIKE 中文子串为主通道 + 字段加权排序；口语化查询归一化（去填充词/助词/语气词）使"大白话"检索可用。</li>
+    <li><strong>确定性 SimHash</strong>：自实现 FNV-1a 64 位哈希替代内置 <code>hash()</code>（随机盐跨进程不稳定），指纹可复现、可测试；词元加权（内容词 2 / 功能字 1）显著提升同义改写识别率。</li>
+    <li><strong>注入内容防御性清洗</strong>：解析层 XML 注入块剥离（仅剥完整闭合块、保留块后真实内容）+ 意图层四级噪声过滤（停用词/评测词/用户模式/语料级 DF），双保险杜绝系统注入污染任务标题。</li>
+    <li><strong>幂等聚类与保守策略</strong>：session 为权威信号、弱信号保持未归类、跨 session 合并默认关闭、人工操作为唯一高权限路径——自动与人工纠错互不干扰，重复执行结果一致。</li>
+    <li><strong>语料级 DF 噪声过滤</strong>：按"词出现在多少条 session"判定环境/评测噪声（阈值 0.6 + 最小条数 3 双条件），比静态停用词更通用，且只滤英文词、保护中文业务词，零第三方分词依赖。</li>
+  </ol>
+
+  <!-- 7. 质量保障 -->
+  <h2 id="section-7">7. 质量保障</h2>
+  <ul>
+    <li><strong>测试体系</strong>：231 项自动化测试 + 3 项跳过，覆盖 18 类 QA 场景（见 5.3），全部在 CI 可复现；</li>
+    <li><strong>数据隔离</strong>：演示/测试使用独立数据库（fixtures/demo.db），绝不触碰用户 <code>~/.ledger</code>；</li>
+    <li><strong>容错设计</strong>：目录不可读、JSON 损坏、LLM 不可用等异常全部优雅降级（跳过/空结果/规则引擎兜底），单文件错误绝不中断扫描；</li>
+    <li><strong>防回归</strong>：注入清洗、SimHash 确定性、FTS 触发器空转等均有专项回归测试；迁移使用幂等 DDL（PRAGMA 查列 + IF NOT EXISTS），禁止手改库。</li>
+  </ul>
+
+  <!-- 8. 部署与运行环境 -->
+  <h2 id="section-8">8. 部署与运行环境</h2>
+  <ul>
+    <li><strong>运行环境</strong>：Python 3.10+（实测 3.13），跨平台（macOS / Unix / Windows，含网络映射盘支持）；</li>
+    <li><strong>存储</strong>：SQLite（WAL 模式 + 外键约束），数据本地化 <code>~/.ledger/</code>（LEDGER_HOME 可覆盖）；归档库 <code>~/.ledger/vault/</code>；</li>
+    <li><strong>部署形态</strong>：CLI 命令（ledger init/add/discover/scan/find/tasks/sessions/link/archive/serve）+ 本地 Web 面板（FastAPI，默认端口 8765），单机部署零外部依赖；</li>
+    <li><strong>扫描模式</strong>：默认只读扫描，隐藏目录/依赖目录自动跳过，文件指纹增量（sha1 前 8KB+size+mtime），重复扫描秒级完成；</li>
+    <li><strong>可选增强</strong>：LLM 摘要（OpenAI 兼容 API，未配置自动降级规则引擎）、Embedding 语义检索（接口预留，未配置自动降级关键词模式并标注不可用）。</li>
+  </ul>
+
+</section>
+</body>
+</html>
