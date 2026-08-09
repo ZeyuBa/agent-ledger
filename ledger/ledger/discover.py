@@ -385,3 +385,105 @@ def discover_sessions(
 
     candidates.sort(key=lambda c: c.started_at, reverse=True)
     return candidates[:max(1, limit)]
+
+
+# ---------------------------------------------------------------------------
+# R2 下沉：CLI discover 的业务规则（纯逻辑，零展示；展示留在 cli.py）
+# ---------------------------------------------------------------------------
+
+
+def register_session_dirs(
+    conn, candidates, register: bool | None = None
+) -> dict:
+    """把候选 session 的有效 cwd 登记为受管目录（dirs 表，幂等）。
+
+    动机：scan_all 只扫 dirs 表已登记目录；discover 只入库 sessions 不登记 dirs，
+    会导致 `discover --yes → scan` 链路扫 0 个文件（用户拿不到产出）。本函数在
+    session 入库时把其 cwd 同步登记为受管目录，让紧随的 scan 能扫到产出。
+
+    register 三态（对应 discover 的 --register-dirs/--no-register-dirs 选项）：
+      - None（默认 auto）：仅登记"探测到产出（file_count>0）且目录存在且非噪声"的
+        cwd —— 避免历史几十个空目录污染 dirs，聚焦有产出的 session；
+      - True（--register-dirs）：登记全部"目录存在且非噪声"的 cwd（显式全量）；
+      - False（--no-register-dirs）：不登记，保持纯 session 入库（兼容旧行为）。
+
+    有效性判定：复用 is_registerable_cwd（目录存在 + 复用 _is_noise 规则，
+    自动跳过用户主目录 / agent 工具目录 / 系统临时目录 / 不存在目录 / 无 cwd）。
+    幂等：dirs.path UNIQUE + INSERT OR IGNORE，已登记路径自动跳过。
+    容错：单条写入失败不中断；label 聚合同一目录的多 agent 工具展示名（如
+    "Codex+Claude Code"），便于识别来源。
+    返回 {"registered", "already", "skipped", "reasons"}。
+    """
+    if register is False:
+        return {"registered": 0, "already": 0, "skipped": 0, "reasons": {}}
+
+    by_path: dict[str, set[str]] = {}
+    skipped_paths: set[str] = set()
+    reasons: dict[str, int] = {}
+
+    def _skip(reason: str, key: str | None = None) -> None:
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if key is not None:
+            skipped_paths.add(key)
+
+    for c in candidates:
+        if c.cwd is None:
+            _skip("无 cwd")
+            continue
+        try:
+            key = str(c.cwd.resolve())
+        except (OSError, RuntimeError, ValueError):
+            _skip("路径解析失败")
+            continue
+        # auto 模式：只登记"探测到产出"的 session cwd（file_count=0 的纯对话跳过）
+        if register is not True and c.file_count <= 0:
+            _skip("无产出（file_count=0）", key)
+            continue
+        ok, reason = is_registerable_cwd(c.cwd)
+        if not ok:
+            _skip(reason, key)
+            continue
+        by_path.setdefault(key, set()).add(c.tool)
+
+    registered = 0
+    already = 0
+    for path, tools in sorted(by_path.items()):
+        label = "+".join(sorted(TOOL_DISPLAY.get(t, t) for t in tools)) or "session-auto"
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO dirs(path, label) VALUES(?, ?)", (path, label)
+            )
+            if cur.rowcount:
+                registered += 1
+            else:
+                already += 1
+        except Exception:
+            # 单条失败（极少见，如 path 格式异常）不中断整批
+            already += 1
+    conn.commit()
+    return {
+        "registered": registered,
+        "already": already,
+        "skipped": len(skipped_paths),
+        "reasons": reasons,
+    }
+
+
+def add_workdirs(conn, candidates) -> list[dict]:
+    """把候选目录写入 dirs 表（幂等 add）。返回有序结果（保持 candidates 顺序）。
+
+    每项 {"status": "added"|"skipped", "path": str, "label": str}：
+    - added：INSERT 成功（dirs.path UNIQUE）；
+    - skipped：已登记（唯一键冲突）等写入失败——幂等跳过，不中断整批。
+    label 取候选的 label()（来源 agent 展示名，多 agent 用 + 连接）。
+    """
+    results: list[dict] = []
+    for c in candidates:
+        label = c.label()
+        try:
+            conn.execute("INSERT INTO dirs(path, label) VALUES(?, ?)", (str(c.path), label))
+            conn.commit()
+            results.append({"status": "added", "path": str(c.path), "label": label})
+        except Exception:
+            results.append({"status": "skipped", "path": str(c.path), "label": label})
+    return results

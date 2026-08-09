@@ -17,6 +17,14 @@
   ledger config show         查看配置（LLM api_key 打码）
   ledger config set llm.base_url https://api.siliconflow.cn/v1   设置配置
   ledger config set llm.enabled true                             启用 LLM
+
+命令组模块（R2 拆分）：
+- cli_config.py：config 命令组（show/set）
+- cli_sessions.py：sessions 命令组（概览回调 + list/backfill/rm）
+- cli_tasks.py：tasks/task 命令组（时间线/详情/rename/merge/split）+ unclassified
+本文件保留：主 app、命令组组合（add_typer）、discover/scan/link/find/archive/open/serve
+等命令与展示层（Table/Panel 渲染）；业务规则（登记目录/过滤）下沉 discover.py，
+SQL 查询下沉 session_store.py / taskops.py。
 """
 from __future__ import annotations
 
@@ -33,12 +41,14 @@ from rich.table import Table
 from rich.text import Text
 
 from .archive import archive_task
+from .cli_config import _set_config_value, config_app
+from .cli_sessions import sessions_app
+from .cli_tasks import CATEGORY_ICON, task_app, tasks_app, unclassified_cmd
 from .config import Config
 from .db import ensure_db, init_db
-from .llm_client import as_bool, as_float, as_int
+from . import discover  # 模块级引用：discover.* 动态查找（测试 monkeypatch ledger.discover.* 生效）
 from .scanner import ScanStats, scan_all
 from .search import find_related_tasks, search
-from . import taskops
 
 app = typer.Typer(
     name="ledger",
@@ -47,109 +57,6 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
-
-CATEGORY_ICON = {
-    "data": "📊", "script": "🐍", "log": "📜", "doc": "📄",
-    "image": "🖼️", "archive": "🗜️", "other": "📦",
-}
-
-
-# ---- E01：config 命令组 ---------------------------------------------------
-
-def _set_config_value(cfg: Config, key: str, value: str) -> None:
-    """按点分键设置配置（llm.* / scan.* / cluster.*）；非法键抛 ValueError。"""
-    v = value.strip()
-    if key == "llm.provider":
-        cfg.llm.provider = v
-    elif key == "llm.base_url":
-        cfg.llm.base_url = v
-    elif key == "llm.model":
-        cfg.llm.model = v
-    elif key == "llm.api_key":
-        if not v:
-            raise ValueError("api_key 不能为空（清空请直接编辑配置文件）")
-        cfg.llm.api_key = v
-    elif key == "llm.enabled":
-        cfg.llm.enabled = as_bool(v, cfg.llm.enabled)
-    elif key == "llm.timeout":
-        cfg.llm.timeout = as_float(v, cfg.llm.timeout)
-    elif key == "llm.temperature":
-        cfg.llm.temperature = as_float(v, cfg.llm.temperature)
-    elif key == "scan.max_depth":
-        cfg.scan.max_depth = as_int(v, cfg.scan.max_depth)
-    elif key == "scan.skip_hidden":
-        cfg.scan.skip_hidden = as_bool(v, cfg.scan.skip_hidden)
-    elif key == "cluster.window_minutes":
-        cfg.cluster.window_minutes = as_int(v, cfg.cluster.window_minutes)
-    elif key == "cluster.min_similarity":
-        cfg.cluster.min_similarity = as_float(v, cfg.cluster.min_similarity)
-    elif key == "cluster.session_merge_enabled":
-        cfg.cluster.session_merge_enabled = as_bool(v, cfg.cluster.session_merge_enabled)
-    elif key == "cluster.session_merge_similarity":
-        cfg.cluster.session_merge_similarity = as_float(v, cfg.cluster.session_merge_similarity)
-    else:
-        raise ValueError(f"未知配置键：{key}（支持 llm.* / scan.* / cluster.*）")
-
-
-config_app = typer.Typer(help="查看/修改配置（LLM 等，E01）", no_args_is_help=True)
-
-
-@config_app.command("show")
-def config_show_cmd():
-    """查看当前配置（LLM 的 api_key 打码显示）。"""
-    cfg = Config.load()
-    table = Table(title="当前配置", show_lines=True, header_style="bold")
-    table.add_column("项")
-    table.add_column("值")
-    table.add_row("配置文件", str(cfg.config_path))
-    table.add_row("数据库", str(cfg.db_path))
-    table.add_row("扫描 max_depth", str(cfg.scan.max_depth))
-    table.add_row("聚类时间窗（分钟）", str(cfg.cluster.window_minutes))
-    table.add_row("聚类相似度阈值", f"{cfg.cluster.min_similarity:.2f}")
-    table.add_row("LLM provider", cfg.llm.provider or "—")
-    table.add_row("LLM base_url", cfg.llm.base_url or "（未配置）")
-    table.add_row("LLM model", cfg.llm.model or "—")
-    table.add_row("LLM 启用", "是" if cfg.llm.enabled else "否")
-    table.add_row("LLM api_key", cfg.llm.masked()["api_key"] or "（未设置）")
-    if cfg.llm.available():
-        status = "[green]可用[/]"
-    elif cfg.llm.is_complete():
-        status = "[yellow]配置完整但未启用[/]（ledger config set llm.enabled true）"
-    else:
-        status = "[red]未配置/不完整[/]（缺 base_url/api_key/model）"
-    table.add_row("LLM 状态", status)
-    console.print(table)
-    console.print(
-        "设置示例：\n"
-        "  ledger config set llm.base_url https://api.siliconflow.cn/v1\n"
-        "  ledger config set llm.model deepseek-ai/DeepSeek-V4-Flash\n"
-        "  ledger config set llm.api_key sk-xxx\n"
-        "  ledger config set llm.enabled true"
-    )
-
-
-@config_app.command("set")
-def config_set_cmd(
-    key: str = typer.Argument(..., help="配置键，如 llm.base_url / llm.api_key / llm.enabled / scan.max_depth"),
-    value: str = typer.Argument(..., help="配置值"),
-):
-    """设置配置项并写入 config.json（api_key 不回显完整值）。"""
-    cfg = Config.load()
-    try:
-        _set_config_value(cfg, key, value)
-    except ValueError as e:
-        console.print(f"[red]✗ {e}[/]")
-        raise typer.Exit(1)
-    try:
-        cfg.save()
-    except OSError as e:
-        console.print(f"[red]✗ 保存失败：{e}[/]")
-        raise typer.Exit(1)
-    display = cfg.llm.masked()["api_key"] if key == "llm.api_key" else value
-    console.print(f"[green]✓ 已设置 {key} = {display}[/]")
-
-
-app.add_typer(config_app, name="config")
 
 
 def _default_db_path() -> Path:
@@ -220,7 +127,6 @@ def discover_cmd(
     --by-workdir 切换到旧目录聚合视图（聚合 cwd 供 add 登记受管目录）。
     """
     from .agent_detect import TOOL_DISPLAY
-    from .discover import discover_sessions
     from .session_store import SessionStore
 
     conn = _db_conn()
@@ -238,7 +144,7 @@ def discover_cmd(
     }
 
     console.print("[cyan]正在扫描本机 agent 会话……[/]")
-    candidates = discover_sessions(
+    candidates = discover.discover_sessions(
         registered_cwds=registered,
         imported_keys=imported,
         workdir=workdir,
@@ -303,7 +209,7 @@ def discover_cmd(
     if yes:
         to_import = [c for c in candidates if not c.is_noise and not c.already_imported]
         # 先登记受管目录再入库：import_candidates 内的 attach_dir_ids 会回填 sessions.dir_id
-        dir_stats = _register_session_dirs(conn, candidates, register=register_dirs)
+        dir_stats = discover.register_session_dirs(conn, candidates, register=register_dirs)
         if not to_import:
             console.print("[yellow]没有需要入库的候选（新且非噪声）。[/]")
             _print_register_dirs_result(dir_stats)
@@ -345,7 +251,7 @@ def discover_cmd(
 
     stats = SessionStore.import_candidates(conn, selected)
     _print_session_import_result(stats)
-    dir_stats = _register_session_dirs(conn, selected, register=register_dirs)
+    dir_stats = discover.register_session_dirs(conn, selected, register=register_dirs)
     _print_register_dirs_result(dir_stats)
 
 
@@ -366,86 +272,6 @@ def _print_session_import_result(stats: dict) -> None:
         "下一步：[cyan]ledger link --yes[/] 注入意图词 · [cyan]ledger scan[/] 索引产出并按 session 聚类\n"
         "查看已入库：[cyan]ledger sessions list[/]"
     )
-
-
-def _register_session_dirs(
-    conn, candidates, register: bool | None = None
-) -> dict:
-    """把候选 session 的有效 cwd 登记为受管目录（dirs 表，幂等）。
-
-    动机：scan_all 只扫 dirs 表已登记目录；discover 只入库 sessions 不登记 dirs，
-    会导致 `discover --yes → scan` 链路扫 0 个文件（用户拿不到产出）。本函数在
-    session 入库时把其 cwd 同步登记为受管目录，让紧随的 scan 能扫到产出。
-
-    register 三态（对应 discover 的 --register-dirs/--no-register-dirs 选项）：
-      - None（默认 auto）：仅登记"探测到产出（file_count>0）且目录存在且非噪声"的
-        cwd —— 避免历史几十个空目录污染 dirs，聚焦有产出的 session；
-      - True（--register-dirs）：登记全部"目录存在且非噪声"的 cwd（显式全量）；
-      - False（--no-register-dirs）：不登记，保持纯 session 入库（兼容旧行为）。
-
-    有效性判定：复用 discover.is_registerable_cwd（目录存在 + 复用 _is_noise 规则，
-    自动跳过用户主目录 / agent 工具目录 / 系统临时目录 / 不存在目录 / 无 cwd）。
-    幂等：dirs.path UNIQUE + INSERT OR IGNORE，已登记路径自动跳过。
-    容错：单条写入失败不中断；label 聚合同一目录的多 agent 工具展示名（如
-    "Codex+Claude Code"），便于识别来源。
-    返回 {"registered", "already", "skipped", "reasons"}。
-    """
-    from .agent_detect import TOOL_DISPLAY
-    from .discover import is_registerable_cwd
-
-    if register is False:
-        return {"registered": 0, "already": 0, "skipped": 0, "reasons": {}}
-
-    by_path: dict[str, set[str]] = {}
-    skipped_paths: set[str] = set()
-    reasons: dict[str, int] = {}
-
-    def _skip(reason: str, key: str | None = None) -> None:
-        reasons[reason] = reasons.get(reason, 0) + 1
-        if key is not None:
-            skipped_paths.add(key)
-
-    for c in candidates:
-        if c.cwd is None:
-            _skip("无 cwd")
-            continue
-        try:
-            key = str(c.cwd.resolve())
-        except (OSError, RuntimeError, ValueError):
-            _skip("路径解析失败")
-            continue
-        # auto 模式：只登记"探测到产出"的 session cwd（file_count=0 的纯对话跳过）
-        if register is not True and c.file_count <= 0:
-            _skip("无产出（file_count=0）", key)
-            continue
-        ok, reason = is_registerable_cwd(c.cwd)
-        if not ok:
-            _skip(reason, key)
-            continue
-        by_path.setdefault(key, set()).add(c.tool)
-
-    registered = 0
-    already = 0
-    for path, tools in sorted(by_path.items()):
-        label = "+".join(sorted(TOOL_DISPLAY.get(t, t) for t in tools)) or "session-auto"
-        try:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO dirs(path, label) VALUES(?, ?)", (path, label)
-            )
-            if cur.rowcount:
-                registered += 1
-            else:
-                already += 1
-        except Exception:
-            # 单条失败（极少见，如 path 格式异常）不中断整批
-            already += 1
-    conn.commit()
-    return {
-        "registered": registered,
-        "already": already,
-        "skipped": len(skipped_paths),
-        "reasons": reasons,
-    }
 
 
 def _print_register_dirs_result(stats: dict) -> None:
@@ -470,12 +296,11 @@ def _print_register_dirs_result(stats: dict) -> None:
 def _discover_workdirs_view(conn, yes: bool, no_scan: bool) -> None:
     """旧目录聚合视图：聚合 cwd 候选，供 add 登记受管目录（兼容 --by-workdir）。"""
     from .agent_detect import TOOL_DISPLAY
-    from .discover import discover_workdirs
 
     registered = {r["path"] for r in conn.execute("SELECT path FROM dirs").fetchall()}
 
     console.print("[cyan]正在扫描本机 agent 会话（按目录聚合）……[/]")
-    candidates = discover_workdirs(registered_paths=registered)
+    candidates = discover.discover_workdirs(registered_paths=registered)
 
     if not candidates:
         console.print("[yellow]未发现任何 agent 会话的 cwd。[/]")
@@ -558,19 +383,18 @@ def _discover_workdirs_view(conn, yes: bool, no_scan: bool) -> None:
 
 
 def _do_add_and_scan(conn, candidates, no_scan: bool) -> None:
-    """对选中的候选执行 add（label=来源 agent）+ scan。"""
-    added = 0
-    skipped = 0
-    for c in candidates:
-        label = c.label()
-        try:
-            conn.execute("INSERT INTO dirs(path, label) VALUES(?, ?)", (str(c.path), label))
-            conn.commit()
-            console.print(f"  [green]✓ 已登记：[/]{c.path}（{label}）")
-            added += 1
-        except Exception:
-            console.print(f"  [blue]· 已存在：[/]{c.path}")
-            skipped += 1
+    """对选中的候选执行 add（label=来源 agent）+ scan。
+
+    业务写入（INSERT INTO dirs）下沉 discover.add_workdirs；此处仅渲染与扫描编排。
+    """
+    results = discover.add_workdirs(conn, candidates)
+    for r in results:
+        if r["status"] == "added":
+            console.print(f"  [green]✓ 已登记：[/]{r['path']}（{r['label']}）")
+        else:
+            console.print(f"  [blue]· 已存在：[/]{r['path']}")
+    added = sum(1 for r in results if r["status"] == "added")
+    skipped = len(results) - added
 
     if no_scan:
         console.print(f"\n[bold]完成：新增 {added} · 跳过 {skipped}（未扫描）[/]")
@@ -594,8 +418,10 @@ def _do_add_and_scan(conn, candidates, no_scan: bool) -> None:
 @app.command("dirs")
 def dirs_cmd():
     """列出所有受管目录。"""
+    from .session_store import SessionStore
+
     conn = _db_conn()
-    rows = conn.execute("SELECT * FROM dirs ORDER BY id").fetchall()
+    rows = SessionStore.list_dirs(conn)
     if not rows:
         console.print("[yellow]还没有受管目录，用 [bold]ledger add <目录>[/bold] 添加[/]")
         return
@@ -607,12 +433,11 @@ def dirs_cmd():
     table.add_column("文件数", justify="right")
     table.add_column("登记时间")
     for r in rows:
-        cnt = conn.execute("SELECT COUNT(*) c FROM files WHERE dir_id=?", (r["id"],)).fetchone()["c"]
         table.add_row(
             str(r["id"]), r["path"],
             r["label"] or "—",
             "[green]启用[/]" if r["enabled"] else "[red]停用[/]",
-            str(cnt),
+            str(r["file_count"]),
             r["added_at"],
         )
     console.print(table)
@@ -704,156 +529,6 @@ def scan_cmd(
     console.print(f"检索试试：[cyan]ledger find 你的关键词[/]")
 
 
-sessions_app = typer.Typer(
-    help="探测 agent 会话概览 + 已入库会话管理（list/backfill/rm）",
-    no_args_is_help=False,
-    invoke_without_command=True,
-)
-
-
-@sessions_app.callback()
-def sessions_cmd(
-    ctx: typer.Context,
-    parse: bool = typer.Option(False, "--parse", help="同时解析并统计会话/用户输入条数"),
-):
-    """探测本机常见 AI agent 工具，列出会话目录与解析统计（只读）。
-
-    默认概览展示工具源 + 已入库/可解析统计；子命令 list/backfill/rm 管理已入库 sessions。
-    """
-    if ctx.invoked_subcommand is not None:
-        return
-    from .agent_detect import TOOL_DISPLAY, detect_agent_tools
-    from .session_parser import parse_agent_tool
-
-    tools = detect_agent_tools()
-    if not tools:
-        console.print("[yellow]未探测到常见 AI agent 工具的会话目录。[/]")
-        console.print("  探测范围：CodeBuddy / Codex / Claude Code / Cursor / ChatGPT Desktop / Gemini")
-        return
-
-    table = Table(title=f"探测到 {len(tools)} 个 agent 会话源", show_lines=True, header_style="bold")
-    table.add_column("工具")
-    table.add_column("会话目录")
-    table.add_column("文件数", justify="right")
-    table.add_column("格式")
-    total_files = total_records = total_prompts = 0
-    for t in tools:
-        total_files += len(t.session_files)
-        display = TOOL_DISPLAY.get(t.name, t.name)
-        if parse:
-            records = parse_agent_tool(t)
-            rec_count = len(records)
-            prompt_count = sum(len(r.prompts) for r in records)
-            total_records += rec_count
-            total_prompts += prompt_count
-            table.add_row(
-                display, str(t.sessions_dir),
-                f"{len(t.session_files)}（解析 {rec_count} 会话 / {prompt_count} 条输入）",
-                t.format,
-            )
-        else:
-            table.add_row(display, str(t.sessions_dir), str(len(t.session_files)), t.format)
-    console.print(table)
-    if parse:
-        console.print(
-            f"共 {total_files} 个会话文件，可解析 [bold]{total_records}[/] 条会话 / "
-            f"[bold]{total_prompts}[/] 条用户输入"
-        )
-    # 已入库统计（sessions 表）
-    conn = _db_conn()
-    imported = conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"]
-    console.print(f"已入库 [bold]{imported}[/] 条 session / 可解析 [bold]{total_records}[/] 条")
-    console.print("把意图词注入台账：[cyan]ledger link --yes[/] · 管理：[cyan]ledger sessions list[/]")
-
-
-@sessions_app.command("list")
-def sessions_list_cmd(
-    workdir: str = typer.Option(None, "--workdir", help="只显示 cwd 在该目录（或子树）的 session"),
-    tool: str = typer.Option(None, "--tool", help="只显示指定工具的 session"),
-    limit: int = typer.Option(100, "--limit", help="最多显示 N 条（默认 100）"),
-):
-    """列出已入库 sessions（join 目录/文件数/任务数/意图词）。"""
-    from .agent_detect import TOOL_DISPLAY
-    from .session_store import SessionStore
-
-    conn = _db_conn()
-    rows = SessionStore.list_all(conn, workdir=workdir, tool=tool, limit=limit)
-    if not rows:
-        console.print("[yellow]还没有已入库的 session。先 [cyan]ledger discover[/] 发现并入库。[/]")
-        return
-    table = Table(title=f"已入库 sessions（{len(rows)} 条）", show_lines=True, header_style="bold")
-    table.add_column("ID", justify="right")
-    table.add_column("工具")
-    table.add_column("会话")
-    table.add_column("时间")
-    table.add_column("意图")
-    table.add_column("所属目录", max_width=30)
-    table.add_column("文件/任务", justify="center")
-    for r in rows:
-        display = TOOL_DISPLAY.get(r["tool"], r["tool"])
-        table.add_row(
-            str(r["id"]),
-            display,
-            r["session_id"][:12],
-            (r["started_at"] or "")[:16] or "—",
-            (r["intents"] or "").replace(";", " ") or "—",
-            str(r["dir_path"] or r["cwd"] or "")[:30] or "（无 cwd）",
-            f"{r['file_count']}/{r['task_count']}",
-        )
-    console.print(table)
-    console.print(
-        "回填老库文件：[cyan]ledger sessions backfill --dry-run[/] · "
-        "删除记录：[cyan]ledger sessions rm <ID> --yes[/]"
-    )
-
-
-@sessions_app.command("backfill")
-def sessions_backfill_cmd(
-    dry_run: bool = typer.Option(False, "--dry-run", help="只统计不写库"),
-    window_minutes: int = typer.Option(120, "--window-minutes", help="时间窗（分钟），默认 120"),
-):
-    """老库存量回填：把 session_id IS NULL 的文件按三重校验挂到已入库 session。
-
-    三重校验（保守，全部满足才回填）：路径在 session.cwd 子树 + mtime 落在
-    [started_at-window, ended_at+window] + 文件名命中会话涉及文件（或 source_hint 含意图词）。
-    默认不自动执行；--dry-run 只统计不写库。
-    """
-    from .session_store import SessionStore
-
-    conn = _db_conn()
-    result = SessionStore.backfill_file_sessions(
-        conn, dry_run=dry_run, window_minutes=window_minutes
-    )
-    verb = "（dry-run，未写库）" if result["dry_run"] else ""
-    console.print(Panel.fit(
-        f"匹配文件：[bold green]{result['matched']}[/] 个 · 未匹配：[bold]{result['unmatched']}[/] 个 {verb}",
-        title="Session 回填",
-    ))
-    if not result["dry_run"]:
-        console.print("已刷新 sessions.file_count 冗余统计。")
-
-
-@sessions_app.command("rm")
-def sessions_rm_cmd(
-    session_ids: list[int] = typer.Argument(..., help="要删除的 session ID（空格分隔，见 sessions list）"),
-    yes: bool = typer.Option(False, "--yes", help="跳过确认"),
-):
-    """删除 session 记录（P2：关联文件保留，files.session_id 置 NULL，不级联删文件）。"""
-    from .session_store import SessionStore
-
-    if not yes and not typer.confirm(
-        f"删除 {len(session_ids)} 条 session 记录？关联文件保留（session_id 置 NULL）。"
-    ):
-        console.print("[yellow]已取消[/]")
-        raise typer.Exit(0)
-    conn = _db_conn()
-    removed = SessionStore.remove(conn, session_ids)
-    console.print(f"[green]✓ 已删除 {removed} 条 session 记录（文件保留）[/]")
-
-
-app.add_typer(sessions_app, name="sessions")
-
-
 @app.command("link")
 def link_cmd(
     yes: bool = typer.Option(False, "--yes", help="跳过确认，把意图词写入 source_hint"),
@@ -931,185 +606,6 @@ def find_cmd(
     console.print(f"打开文件：[cyan]ledger open <ID>[/] · 查看任务：[cyan]ledger task <ID>[/]")
 
 
-@app.command("tasks")
-def tasks_cmd(
-    limit: int = typer.Option(20, "--limit", "-n", help="显示最近 N 个任务"),
-    include_archived: bool = typer.Option(False, "--archived", help="包含已归档任务"),
-):
-    """任务时间线（最近产出）。"""
-    conn = _db_conn()
-    sql = """SELECT t.*, d.path AS dir_path FROM tasks t
-             LEFT JOIN dirs d ON d.id=t.dir_id
-             WHERE 1=1"""
-    if not include_archived:
-        sql += " AND t.archived=0"
-    sql += " ORDER BY t.started_at DESC LIMIT ?"
-    rows = conn.execute(sql, (limit,)).fetchall()
-    if not rows:
-        console.print("[yellow]暂无任务。先 [cyan]ledger scan[/] 索引你的工作目录[/]")
-        return
-    table = Table(title=f"最近 {len(rows)} 个任务", show_lines=True, header_style="bold")
-    table.add_column("ID", justify="right")
-    table.add_column("时间")
-    table.add_column("标题", max_width=40)
-    table.add_column("文件数", justify="right")
-    table.add_column("目录", max_width=28)
-    for t in rows:
-        arch = " [dim]🗄[/]" if t["archived"] else ""
-        table.add_row(
-            str(t["id"]),
-            (t["started_at"] or "")[:16],
-            f"{t['title']}{arch}",
-            str(t["file_count"]),
-            str(t["dir_path"] or "")[:28],
-        )
-    console.print(table)
-    console.print(f"查看任务详情：[cyan]ledger task <ID>[/] · 归档：[cyan]ledger archive <ID>[/]")
-
-
-@app.command("unclassified")
-def unclassified_cmd(
-    limit: int = typer.Option(50, "--limit", "-n", help="显示条数"),
-):
-    """列出未归类文件（弱信号产出，可用任务操作人工归属）。"""
-    conn = _db_conn()
-    rows = conn.execute(
-        """SELECT id, name, path, summary, tags, category, readable_name, size, ai_likely, mtime
-           FROM files WHERE task_id IS NULL AND archived=0
-           ORDER BY mtime DESC LIMIT ?""",
-        (limit,),
-    ).fetchall()
-    if not rows:
-        console.print("[yellow]没有未归类文件。[/]")
-        return
-    table = Table(title=f"未归类文件（{len(rows)} 个）", show_lines=True, header_style="bold")
-    table.add_column("#", justify="right", style="dim")
-    table.add_column("文件")
-    table.add_column("摘要", max_width=44)
-    table.add_column("标签", max_width=20)
-    table.add_column("AI", justify="center")
-    for r in rows:
-        ai = "[yellow]🤖[/]" if r["ai_likely"] else "—"
-        tags = "、".join((r["tags"] or "").split(",")[:4]) or "—"
-        table.add_row(
-            str(r["id"]),
-            f"{CATEGORY_ICON.get(r['category'], '📦')} {r['name']}",
-            r["summary"], tags, ai,
-        )
-    console.print(table)
-    console.print(f"人工归属：在 Web 面板任务内用「合并/拆分」纠错；检索定位：[cyan]ledger find <关键词>[/]")
-
-
-def _show_task_detail(task_id: int) -> None:
-    """任务详情（产出文件清单）。"""
-    conn = _db_conn()
-    t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-    if t is None:
-        console.print(f"[red]任务 {task_id} 不存在[/]")
-        raise typer.Exit(1)
-    files = conn.execute(
-        "SELECT * FROM files WHERE task_id=? ORDER BY mtime", (task_id,)
-    ).fetchall()
-    arch = " [dim](已归档)[/]" if t["archived"] else ""
-    console.print(Panel.fit(
-        f"[bold]#{t['id']} {t['title']}[/]{arch}\n"
-        f"时间：{t['started_at']} → {t['ended_at']}\n"
-        f"目录：{t['dir_path'] or '—（跨目录）'}\n"
-        f"文件数：{len(files)}"
-        + (f"\n归档位置：{t['archived_to']}" if t["archived_to"] else ""),
-        title="任务详情",
-    ))
-    if not files:
-        console.print("[yellow]该任务暂无文件记录[/]")
-        return
-    table = Table(show_lines=True, header_style="bold")
-    table.add_column("#", justify="right", style="dim")
-    table.add_column("文件")
-    table.add_column("摘要", max_width=50)
-    table.add_column("状态")
-    for f in files:
-        icon = CATEGORY_ICON.get(f["category"], "📦")
-        status = "[green]✓ 已归档[/]" if f["archived"] else "[cyan]原位[/]"
-        table.add_row(str(f["id"]), f"{icon} {f['name']}", f["summary"], status)
-    console.print(table)
-    console.print(
-        f"归档此任务：[cyan]ledger archive {task_id} --yes[/] · 打开文件：[cyan]ledger open <文件ID>[/]"
-    )
-
-
-@app.command("task")
-def task_cmd(
-    command: str = typer.Argument(..., help="<ID> | rename <ID> <标题> | merge <A> <B> | split <ID> <文件ID...>"),
-    args: list[str] = typer.Argument(None, help="命令参数（子命令后的参数）"),
-    yes: bool = typer.Option(False, "--yes", help="写操作（rename/merge/split）跳过确认"),
-):
-    """任务操作：查看详情 / 改标题 / 合并 / 拆分。
-
-    - ledger task <ID>                查看任务详情
-    - ledger task rename <ID> <标题>  修改任务标题
-    - ledger task merge <A> <B>       合并（B 并入 A）
-    - ledger task split <ID> <文件ID...>  拆分：把文件移出任务（回未归类）
-    写操作需 --yes 或交互确认。
-    """
-    conn = _db_conn()
-    if command.isdigit():
-        _show_task_detail(int(command))
-        return
-
-    if command == "rename":
-        if len(args) < 2:
-            console.print("[yellow]用法：ledger task rename <任务ID> <新标题> [--yes][/]")
-            raise typer.Exit(1)
-        task_id, title = int(args[0]), (args[1] or "").strip() or "未命名任务"
-        if not yes and not typer.confirm(f"将任务 #{task_id} 标题改为「{title}」？"):
-            console.print("[yellow]已取消[/]")
-            raise typer.Exit(0)
-        try:
-            taskops.rename_task(conn, task_id, title)
-        except ValueError as e:
-            console.print(f"[red]✗ {e}[/]")
-            raise typer.Exit(1)
-        console.print(f"[green]✓ 任务 #{task_id} 标题已改为：{title}[/]")
-        return
-
-    if command == "merge":
-        if len(args) < 2:
-            console.print("[yellow]用法：ledger task merge <目标任务ID> <被合并任务ID> [--yes][/]")
-            raise typer.Exit(1)
-        a, b = int(args[0]), int(args[1])
-        if not yes and not typer.confirm(f"把任务 #{b} 的产出并入任务 #{a}，并删除任务 #{b}？"):
-            console.print("[yellow]已取消[/]")
-            raise typer.Exit(0)
-        try:
-            info = taskops.merge_tasks(conn, a, b)
-        except ValueError as e:
-            console.print(f"[red]✗ {e}[/]")
-            raise typer.Exit(1)
-        console.print(f"[green]✓ 已合并：{info['files_moved']} 个文件并入任务 #{a}[/]")
-        return
-
-    if command == "split":
-        if len(args) < 2:
-            console.print("[yellow]用法：ledger task split <任务ID> <文件ID...> [--yes][/]")
-            raise typer.Exit(1)
-        task_id = int(args[0])
-        file_ids = [int(x) for x in args[1:]]
-        if not yes and not typer.confirm(f"把 {len(file_ids)} 个文件移出任务 #{task_id}（回未归类）？"):
-            console.print("[yellow]已取消[/]")
-            raise typer.Exit(0)
-        try:
-            info = taskops.split_task(conn, task_id, file_ids)
-        except ValueError as e:
-            console.print(f"[red]✗ {e}[/]")
-            raise typer.Exit(1)
-        console.print(f"[green]✓ 已移出 {info['files_moved']} 个文件" + ("，任务已删除" if info["task_deleted"] else "") + "[/]")
-        return
-
-    console.print(f"[red]未知子命令：{command}[/]")
-    console.print("[yellow]用法：ledger task <ID> / task rename <ID> <标题> / task merge <A> <B> / task split <ID> <文件ID...>[/]")
-    raise typer.Exit(1)
-
-
 @app.command("archive")
 def archive_cmd(
     task_id: int = typer.Argument(..., help="要归档的任务 ID"),
@@ -1184,6 +680,15 @@ def serve_cmd(
     import uvicorn
 
     uvicorn.run(app_obj, host=host, port=port, log_level="warning")
+
+
+# ---- 命令组组合（R2：config / sessions / tasks / task 分模块注册）----
+
+app.command("unclassified")(unclassified_cmd)
+app.add_typer(config_app, name="config")
+app.add_typer(sessions_app, name="sessions")
+app.add_typer(tasks_app, name="tasks")
+app.add_typer(task_app, name="task")
 
 
 def main():

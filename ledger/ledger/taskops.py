@@ -94,3 +94,49 @@ def unassign_file(conn: sqlite3.Connection, file_id: int) -> None:
     if old_task is not None:
         _refresh_count_and_cleanup(conn, old_task)
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# 查询（R2 下沉：CLI tasks/task/unclassified 的内嵌 SQL 统一迁到这里）
+# ---------------------------------------------------------------------------
+
+
+def list_tasks(
+    conn: sqlite3.Connection, limit: int = 20, include_archived: bool = False
+) -> list[sqlite3.Row]:
+    """任务时间线：tasks join dirs，按 started_at 降序取最近 N 个。"""
+    sql = """SELECT t.*, d.path AS dir_path FROM tasks t
+             LEFT JOIN dirs d ON d.id=t.dir_id
+             WHERE 1=1"""
+    if not include_archived:
+        sql += " AND t.archived=0"
+    sql += " ORDER BY t.started_at DESC LIMIT ?"
+    return conn.execute(sql, (max(1, limit),)).fetchall()
+
+
+def get_task_detail(
+    conn: sqlite3.Connection, task_id: int
+) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
+    """任务详情：任务行 + 产出文件清单（按 mtime 升序）。任务不存在返回 (None, [])。"""
+    t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if t is None:
+        return None, []
+    files = conn.execute(
+        "SELECT * FROM files WHERE task_id=? ORDER BY mtime", (task_id,)
+    ).fetchall()
+    return t, files
+
+
+def list_unclassified_files(
+    conn: sqlite3.Connection, limit: int | None = 50
+) -> list[sqlite3.Row]:
+    """未归类文件：task_id IS NULL 且未归档，按 mtime 降序；limit=None 时全量。
+
+    R2 消重：CLI（ledger unclassified）与 Web（/api/tasks/unclassified）共用本函数。
+    """
+    sql = """SELECT id, name, path, summary, tags, category, readable_name, size, ai_likely, mtime
+             FROM files WHERE task_id IS NULL AND archived=0
+             ORDER BY mtime DESC"""
+    if limit is not None:
+        return conn.execute(sql + " LIMIT ?", (max(1, limit),)).fetchall()
+    return conn.execute(sql).fetchall()

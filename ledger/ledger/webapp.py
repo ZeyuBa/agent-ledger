@@ -402,13 +402,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/tasks/unclassified")
     def unclassified():
-        """未归类文件列表（弱信号产出 + 人工拆分移出的文件）。"""
+        """未归类文件列表（弱信号产出 + 人工拆分移出的文件）。
+
+        R2 消重：与 CLI `ledger unclassified` 共用 taskops.list_unclassified_files。
+        """
         with conn() as c:
-            rows = c.execute(
-                """SELECT id, name, path, summary, tags, category, readable_name, size, ai_likely, mtime
-                   FROM files WHERE task_id IS NULL AND archived=0
-                   ORDER BY mtime DESC"""
-            ).fetchall()
+            rows = taskops.list_unclassified_files(c, limit=None)
             return [dict(r) for r in rows]
 
     @app.post("/api/tasks/merge")
@@ -423,12 +422,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.get("/api/tasks/{task_id}")
     def task_detail(task_id: int):
         with conn() as c:
-            t = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            t, files = taskops.get_task_detail(c, task_id)
             if t is None:
                 raise HTTPException(404, "任务不存在")
-            files = c.execute(
-                "SELECT * FROM files WHERE task_id=? ORDER BY mtime", (task_id,)
-            ).fetchall()
             item = dict(t)
             item["files"] = [dict(f) for f in files]
             return item

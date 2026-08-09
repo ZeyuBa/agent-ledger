@@ -285,6 +285,22 @@ class SessionStore:
         return dict(row) if row is not None else None
 
     @staticmethod
+    def list_dirs(conn: sqlite3.Connection) -> list[dict]:
+        """列出受管目录（dirs 表全量，含每个目录的已索引文件数，按 id 升序）。
+
+        R2 下沉：CLI `ledger dirs` 原内嵌 SQL 迁到这里（数据访问层统一）。
+        """
+        rows = conn.execute("SELECT * FROM dirs ORDER BY id").fetchall()
+        out: list[dict] = []
+        for r in rows:
+            item = dict(r)
+            item["file_count"] = conn.execute(
+                "SELECT COUNT(*) c FROM files WHERE dir_id=?", (r["id"],)
+            ).fetchone()["c"]
+            out.append(item)
+        return out
+
+    @staticmethod
     def attach_dir_ids(conn: sqlite3.Connection) -> int:
         """回填 sessions.dir_id：cwd 与 dirs.path（resolve 后）精确匹配。返回更新行数。"""
         dirs = {}
