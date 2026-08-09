@@ -22,7 +22,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .agent_detect import TOOL_DISPLAY, detect_agent_tools
-from .session_parser import extract_session_intent, parse_agent_tool
+from .session_parser import (
+    SessionRecord,
+    corpus_noise_words,
+    extract_session_intent,
+    parse_agent_tool,
+)
 
 # agent 工具自身的目录名（路径中任一部分匹配即视为噪声）
 NOISE_AGENT_DIR_NAMES = frozenset({
@@ -314,6 +319,10 @@ def discover_sessions(
 
     tools = detect_agent_tools(home)
     candidates: list[CandidateSession] = []
+    # 先解析全部记录，统一计算语料级文档频率噪声（a1-6/answer 等环境词），
+    # 再逐 session 提取过滤后的意图词——保证各 session 的过滤口径一致。
+    tool_records: list[tuple[AgentTool, list[SessionRecord]]] = []
+    all_records: list[SessionRecord] = []
     for t in tools:
         if tool and t.name != tool:
             continue
@@ -321,6 +330,10 @@ def discover_sessions(
             records = parse_agent_tool(t)
         except (OSError, ValueError):
             continue  # 容错：单工具解析失败跳过，不中断
+        tool_records.append((t, records))
+        all_records.extend(records)
+    noise_words = corpus_noise_words(all_records)
+    for t, records in tool_records:
         for rec in records:
             cwd_str = (rec.cwd or "").strip()
             cwd: Path | None = None
@@ -350,7 +363,7 @@ def discover_sessions(
                 cwd=cwd,
                 started_at=rec.started_at or "",
                 ended_at=rec.ended_at or "",
-                intents=extract_session_intent(rec),
+                intents=extract_session_intent(rec, noise_words=noise_words),
                 prompt_count=len(rec.prompts),
                 file_count=len(rec.files),
                 source_file=rec.source_file or "",

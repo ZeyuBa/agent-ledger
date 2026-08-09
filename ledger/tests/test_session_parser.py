@@ -12,7 +12,10 @@ from ledger.agent_detect import AgentTool, detect_agent_tools
 from ledger.link_sessions import _merge_hint, link_session_context
 from ledger.session_parser import (
     SessionRecord,
+    clean_intent_string,
+    corpus_noise_words,
     extract_intent,
+    extract_session_intent,
     parse_agent_tool,
     parse_session_history,
 )
@@ -256,6 +259,120 @@ def test_extract_intent_falls_back_to_tool_key() -> None:
 
 def test_extract_intent_returns_empty_for_no_prompts() -> None:
     assert extract_intent([SessionRecord(tool="codebuddy", cwd="/x", prompts=[])]) == {}
+
+
+# ---------------------------------------------------------------------------
+# 意图词质量过滤（迭代 2）：文档频率 + 评测噪声 + 用户名
+# ---------------------------------------------------------------------------
+
+
+def _noisy_records() -> list[SessionRecord]:
+    """构造 5 条记录：answer/bad/a1-6 出现在 >60%（4/5）记录中（环境噪声），
+    抖音/清洗/订单是业务词（保留），codex/document 是有信息量英文词（保留）。"""
+    base_noise = " answer bad a1-6 root instructions no"
+    return [
+        SessionRecord(tool="codex", cwd=f"/w{i}",
+                      prompts=[f"把抖音订单清洗一下{base_noise}"]) if i < 4 else
+        SessionRecord(tool="codex", cwd=f"/w{i}",
+                      prompts=[f"阅读 codex document 并整理{base_noise}"])
+        for i in range(5)
+    ]
+
+
+def test_extract_intent_filters_corpus_noise_words() -> None:
+    """文档频率过滤：>60% session 都出现的英文词（answer/bad/a1-6/root）被滤除。"""
+    records = _noisy_records()
+    intent = extract_intent(records)
+    assert len(intent) == 5
+    for words in intent.values():
+        for noise in ("answer", "bad", "a1-6", "root", "instructions", "no"):
+            assert noise not in words
+    # 中文业务词保留
+    assert "抖音" in intent["/w0"]
+    assert "清洗" in intent["/w0"]
+    assert "订单" in intent["/w0"]
+
+
+def test_extract_intent_keeps_informative_english() -> None:
+    """保护词保留：codex/document 即使文档频率高也不算噪声。"""
+    records = _noisy_records()
+    intent = extract_intent(records)
+    words = intent["/w4"]
+    assert "codex" in words
+    assert "document" in words
+
+
+def test_extract_session_intent_filters_and_falls_back() -> None:
+    """单条记录提取：静态噪声（answer/bad/a1-6/root）被滤；业务词保留。"""
+    rec = SessionRecord(
+        tool="codex", cwd="/w", session_id="s1",
+        prompts=["把销售订单清洗一下 answer bad a1-6 root no"],
+    )
+    words = extract_session_intent(rec, noise_words=frozenset())
+    assert "answer" not in words
+    assert "bad" not in words
+    assert "a1-6" not in words
+    assert "root" not in words
+    # 完整业务二元组应出现在结果中
+    assert "销售" in words
+    assert "订单" in words
+    assert "清洗" in words
+
+
+def test_extract_session_intent_noise_only_falls_back_empty() -> None:
+    """纯噪声 prompt（只有用户名/评测词）→ 过滤后无有效意图 → 返回 []（不硬凑）。"""
+    rec = SessionRecord(tool="codex", cwd="/w", prompts=["a1-6 answer bad good root no yes"])
+    assert extract_session_intent(rec, noise_words=frozenset()) == []
+
+
+def test_corpus_noise_words_small_corpus_protected() -> None:
+    """小语料保护：1 条记录时所有词占比 100%，不应被 DF 过滤（min_df_count=3）。"""
+    records = [SessionRecord(tool="codex", cwd="/w", prompts=["hello world stuff"])]
+    noise = corpus_noise_words(records)
+    assert "hello" not in noise
+    assert "world" not in noise
+
+
+def test_corpus_noise_words_df_filters_non_static_high_frequency() -> None:
+    """DF（文档频率）分支：非静态词 say/one/time 高频（>60% 记录）→ 被 DF 滤除。
+
+    say/one/time 均不在 _EVAL_NOISE_EN（静态噪声在 tokenize 层就滤，打不到 DF 分支），
+    只有 corpus_noise_words 的 DF 统计能识别它们为语料级环境噪声。
+    """
+    records = [
+        SessionRecord(tool="codex", cwd=f"/w{i}",
+                      prompts=["please say one time please"]) if i < 5 else
+        SessionRecord(tool="codex", cwd="/w5", prompts=["build the widget"])
+        for i in range(6)
+    ]
+    noise = corpus_noise_words(records)
+    # 5/6=83% ≥ 60% 且 5 ≥ 3 → DF 噪声
+    assert "say" in noise
+    assert "one" in noise
+    assert "time" in noise
+    # 低频词（1/6=17%）保留
+    assert "widget" not in noise
+    assert "build" not in noise
+
+
+def test_extract_session_intent_applies_corpus_noise_words() -> None:
+    """extract_session_intent 传 noise_words 时应用 DF 过滤：say 滤除、低频词保留。"""
+    rec = SessionRecord(
+        tool="codex", cwd="/w", prompts=["please say one time and build the widget"]
+    )
+    words = extract_session_intent(rec, noise_words=frozenset({"say", "one", "time"}))
+    assert "say" not in words
+    assert "one" not in words
+    assert "time" not in words
+    assert "widget" in words
+
+
+def test_clean_intent_string_filters_old_noise() -> None:
+    """防御过滤：清洗老库旧噪声 intents（a1-6/answer/bad/root），保留业务词。"""
+    assert clean_intent_string("a1-6;answer;bad;good;root;五种") == ["五种"]
+    assert clean_intent_string("销售;订单;清洗") == ["销售", "订单", "清洗"]
+    assert clean_intent_string("root;a1-6;codex;2026-07-12;answer") == ["codex"]
+    assert clean_intent_string("") == []
 
 
 def test_parse_jsonl_skips_internal_system_reminders(tmp_path: Path) -> None:

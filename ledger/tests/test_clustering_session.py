@@ -197,3 +197,110 @@ def test_cross_session_merge_below_threshold(conn, add_dir, add_file) -> None:
     )
     clustering.cluster_all(conn, cfg)
     assert conn.execute("SELECT COUNT(*) c FROM tasks").fetchone()["c"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 标题可读性（迭代 2）：session 意图词优先 + 中文短语替换裸二元组
+# ---------------------------------------------------------------------------
+
+
+def test_session_title_uses_intents(conn, add_dir, add_file) -> None:
+    """session 聚类：标题优先用（过滤后）意图词。"""
+    d = add_dir(Path("/tmp/t"))
+    sid = _insert_session(conn, "s1", "/tmp/t", intents="销售;订单;清洗")
+    f1 = add_file(d, "clean.py", T0, tags="", summary="")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    assert task["title"].startswith("销售")
+    assert "订单" in task["title"]
+
+
+def test_session_title_prefers_summary_phrase_over_bare_bigram(conn, add_dir, add_file) -> None:
+    """中文可读性：意图词含裸二元组（售订/单清）时，优先用 summary 完整短语。"""
+    d = add_dir(Path("/tmp/ph"))
+    sid = _insert_session(conn, "s1", "/tmp/ph", intents="售订;单清;销售;订单;清洗")
+    # summary 含完整短语「销售订单清洗」→ 标题应使用完整短语而非裸二元组
+    f1 = add_file(d, "sales.csv", T0, tags="", summary="销售订单清洗结果表")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    assert "销售订单清洗" in task["title"]
+    # 裸二元组不再作为标题主体
+    assert not task["title"].startswith("售订")
+    assert not task["title"].startswith("单清")
+
+
+def test_session_title_fallback_theme(conn, add_dir, add_file) -> None:
+    """session 无意图词 → 回退 _cluster_theme（标签/文件名/目录）。"""
+    d = add_dir(Path("/tmp/fb"))
+    sid = _insert_session(conn, "s1", "/tmp/fb", intents="")
+    f1 = add_file(d, "告警模型_设计.md", T0, tags="告警预测模型设计,文档", summary="文档：告警预测模型设计")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    assert "告警" in task["title"]
+
+
+def test_session_title_defensive_filters_old_noise_intents(conn, add_dir, add_file) -> None:
+    """升级路径防御：老库旧噪声 intents（a1-6;answer;bad;good;root）不再进入标题。
+
+    只读清洗：sessions 表存量值保持不变，但聚类标题必须干净（回退标签/文件名）。
+    """
+    d = add_dir(Path("/tmp/def"))
+    sid = _insert_session(conn, "s1", "/tmp/def", intents="a1-6;answer;bad;good;root")
+    f1 = add_file(d, "告警模型_设计.md", T0, tags="告警预测模型设计,文档", summary="文档：告警预测模型设计")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    # 噪声词绝不进入标题
+    for noise in ("a1-6", "answer", "bad", "good", "root"):
+        assert noise not in task["title"]
+    # 过滤后为空 → 回退标签众数
+    assert "告警预测模型设计" == task["title"]
+    # 只读清洗：sessions 表存量值不变
+    row = conn.execute("SELECT intents FROM sessions WHERE id=?", (sid,)).fetchone()
+    assert row["intents"] == "a1-6;answer;bad;good;root"
+
+
+def test_session_title_defensive_filter_keeps_surviving_word(conn, add_dir, add_file) -> None:
+    """防御过滤只去静态噪声：旧 intents 中真实中文词（五种）保留，噪声词移除。"""
+    d = add_dir(Path("/tmp/def3"))
+    sid = _insert_session(conn, "s1", "/tmp/def3", intents="a1-6;answer;bad;good;root;五种")
+    f1 = add_file(d, "告警模型_设计.md", T0, tags="告警预测模型设计,文档", summary="文档：告警预测模型设计")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    for noise in ("a1-6", "answer", "bad", "good", "root"):
+        assert noise not in task["title"]
+    # 真实中文意图词保留（不误滤）
+    assert "五种" in task["title"]
+
+
+def test_session_title_defensive_filter_all_noise_falls_back_filename(
+    conn, add_dir, add_file
+) -> None:
+    """旧噪声 intents 清洗后为空且无标签 → 回退文件名/目录，不硬凑噪声标题。"""
+    d = add_dir(Path("/tmp/def2"))
+    sid = _insert_session(conn, "s1", "/tmp/def2", intents="a1-6;answer;bad;root;no;yes")
+    f1 = add_file(d, "report.md", T0, tags="", summary="文档")
+    _set_session(conn, [f1], sid)
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT title FROM tasks").fetchone()
+    for noise in ("a1-6", "answer", "bad", "root", "no", "yes"):
+        assert noise not in task["title"]
+    # 回退到文件名/目录主题
+    assert task["title"] != ""
+    assert "report" in task["title"] or "def2" in task["title"]

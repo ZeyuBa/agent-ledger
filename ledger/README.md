@@ -28,7 +28,7 @@
 | 中文检索 | `ledger find 抖音数据` 用大白话找文件，命中文件内容而非仅文件名 |
 | 归档治理 | 重要任务一键归档到 `~/.ledger/vault/`，原地留快捷方式（符号链接 / .url / .lnk），原目录清爽 |
 | AI 产出标记 | 疑似 AI 产出的文件打上"AI 产出"徽章（扩展名/噪音词启发式，仅标记不过滤） |
-| 跨会话意图注入 | 探测本机 CodeBuddy/Codex/Claude Code 等 agent 会话，把只存在于对话里的意图词（如"抖音/清洗"）**按 session 维度**写回 `source_hint`，同目录多 session 互不污染 |
+| 跨会话意图注入 | 探测本机 CodeBuddy/Codex/Claude Code 等 agent 会话，把只存在于对话里的意图词（如"抖音/清洗"）**按 session 维度**写回 `source_hint`，同目录多 session 互不污染。意图词质量过滤：文档频率（>60% session 都出现的英文环境/评测词如 `answer/bad/a1-6` 自动滤除）+ 停用词扩展 + 用户名/日期模式，保留中文业务词与有信息量英文词（codex/browser/document 等） |
 | 自动发现 session/workdir | `ledger discover` 主视图列出 session 卡片供勾选入库（列含产出，`0` 标「无产出」；`--by-workdir` 切换旧目录聚合视图）。入库时**自动把有效 session cwd 登记为受管目录**（默认仅登记有产出的目录，`--register-dirs` 全量 / `--no-register-dirs` 关闭），让紧随的 `ledger scan` 能直接索引到产出文件 |
 | 零侵入 | 默认只读扫描，不移动、不删除任何文件；写操作全部显式触发 |
 
@@ -157,7 +157,7 @@ ledger serve
 ledger discover --yes   # 以 session 为单位入库本次会话，并自动登记有产出的工作目录
 ledger scan             # 索引产出文件并按 session 聚类（新增文件自动关联会话）
 ledger link --yes       # 按 session 注入意图词，关联产出文件（"抖音/清洗"可检索）
-ledger scan             # 按 session 主信号重新聚类（标题含意图词）
+ledger scan             # 按 session 主信号重新聚类（标题含过滤后的意图词；无意图词回退标签/文件名/目录）
 ```
 
 > **discover → scan 链路**：`ledger discover --yes` 入库 session 时，会把"探测到产出且

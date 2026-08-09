@@ -17,7 +17,12 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .session_parser import SessionRecord, extract_session_intent, parse_agent_tool
+from .session_parser import (
+    SessionRecord,
+    corpus_noise_words,
+    extract_session_intent,
+    parse_agent_tool,
+)
 from .session_store import SessionStore, session_involved_names
 
 if TYPE_CHECKING:
@@ -200,12 +205,13 @@ def link_session_context(
     if not records:
         return 0
 
+    noise_words = corpus_noise_words(records)
     rows = conn.execute(
         "SELECT id, path, name, session_id, source_hint FROM files LIMIT ?", (max_files,)
     ).fetchall()
     updates: dict[int, str] = {}
     for rec in records:
-        words = extract_session_intent(rec)
+        words = extract_session_intent(rec, noise_words=noise_words)
         if not words:
             continue
         involved = {Path(f).name for f in rec.files if f}

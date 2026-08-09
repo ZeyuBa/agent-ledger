@@ -22,7 +22,12 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from .session_parser import SessionRecord, extract_session_intent, parse_session_history
+from .session_parser import (
+    SessionRecord,
+    corpus_noise_words,
+    extract_session_intent,
+    parse_session_history,
+)
 
 # source_hint / intents 分隔符（与 link_sessions._merge_hint 保持一致）
 _HINT_SPLIT_RE = re.compile(r"[,;，；]")
@@ -97,11 +102,13 @@ class SessionStore:
         if not records:
             return 0
         inserted = 0
+        # 语料级文档频率噪声（a1-6/answer/say 等环境词）在入库时一次性滤除
+        noise_words = corpus_noise_words(records)
         for rec in records:
             tool = (rec.tool or "").strip() or "unknown"
             session_id = (rec.session_id or "").strip() or "unknown"
             cwd = (rec.cwd or "").strip()
-            intents = ";".join(extract_session_intent(rec))
+            intents = ";".join(extract_session_intent(rec, noise_words=noise_words))
             started_at = rec.started_at or ""
             ended_at = rec.ended_at or ""
             source_file = rec.source_file or ""

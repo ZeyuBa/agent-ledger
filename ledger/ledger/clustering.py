@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import ClusterConfig
+from .session_parser import clean_intent_string
 from .similarity import keyword_jaccard, name_prefix_sim
 
 # 泛词：标签/摘要中信息量低的词，不作为任务标题/信号词
@@ -35,6 +36,21 @@ NAME_NOISE = {
     "data", "dataset", "file", "files", "new", "copy", "export", "exported",
     "tmp", "temp", "test", "backup", "merged", "merge", "v1", "v2", "v3",
     "v4", "v5", "out", "input",
+    # 泛化英文文件名兜底（用户难以理解，迭代 2 可读性优化）：
+    "main", "init", "config", "configure", "package", "conv", "inference",
+    "utils", "util", "helper", "helpers", "app", "setup", "index", "default",
+    "readme", "common", "core", "base", "server", "client", "run", "entry",
+    "module", "function", "functions", "script", "scripts", "example",
+    "examples", "model", "models", "schema",
+}
+# 泛化英文目录名（目录名兜底时跳过，向上取更有信息量的目录）
+_GENERIC_DIR_NAMES = {
+    "src", "lib", "libs", "tests", "test", "output", "outputs", "out",
+    "data", "dataset", "datasets", "tmp", "temp", "build", "dist",
+    "node_modules", "wiki", "raw", "repo-snapshot", "docs", "doc",
+    "scripts", "utils", "util", "common", "core", "config", "logs",
+    "log", "results", "result", "checkpoints", "models", "snapshots",
+    "generated", "exports", "files", "assets",
 }
 # 信号权重默认值（与 ClusterConfig 默认一致；embedding 未配置恒为 0）
 _NAME_WEIGHT = 0.3
@@ -141,22 +157,50 @@ def _cluster_window(
     return clusters
 
 
+def _dirname_theme(cluster: list[sqlite3.Row]) -> str:
+    """目录名兜底：跳过泛化英文目录（src/tests/output 等），向上取首个有信息量目录名。"""
+    for r in cluster:
+        d = Path(r["path"]).parent
+        while d.name and d.name.lower() in _GENERIC_DIR_NAMES:
+            d = d.parent
+        if d.name:
+            return d.name
+    return Path(cluster[0]["path"]).parent.name
+
+
 def _cluster_theme(cluster: list[sqlite3.Row]) -> str:
-    """聚合主题词：标签众数 → 文件名主题 → 目录名兜底。"""
-    counter: Counter = Counter()
+    """聚合主题词：标签众数 → summary 中文关键词 → 文件名主题 → 目录名兜底。
+
+    迭代 2 可读性优化：
+    - 标签众数仍是**最权威**来源（如「模拟考试对话答案整理」不被 summary 泛词淹没）；
+    - 无标签时用 summary 中文关键词替换英文文件名兜底（inference/conv/main 等）；
+    - 文件名主题过滤泛化英文名（main/config/package 等）；
+    - 目录名兜底跳过泛化目录（src/tests/output 等）。
+    """
+    # 1) 标签众数（最权威、最简洁）
+    tag_counter: Counter = Counter()
     for r in cluster:
         for tag in (r["tags"] or "").split(","):
             tag = tag.strip()
             if tag and tag not in GENERIC_TOPIC:
-                counter[tag] += 1
-    for word, _cnt in counter.most_common():
-        if word not in GENERIC_TOPIC:
-            return word
+                tag_counter[tag] += 1
+    for word, _cnt in tag_counter.most_common():
+        return word
+    # 2) summary 中文关键词（仅当无标签时，用中文替换英文文件名兜底）
+    kw_counter: Counter = Counter()
+    for r in cluster:
+        for w in _KEYWORD_RE.findall(r["summary"] or ""):
+            if len(w) >= 2 and w not in GENERIC_TOPIC:
+                kw_counter[w] += 1
+    for word, _cnt in kw_counter.most_common():
+        return word
+    # 3) 文件名主题
     for r in cluster:
         theme = _theme_from_name(r["path"])
         if theme:
             return theme
-    return Path(cluster[0]["path"]).parent.name
+    # 4) 目录名兜底
+    return _dirname_theme(cluster)
 
 
 def _create_task(conn: sqlite3.Connection, cluster: list[sqlite3.Row]) -> int:
@@ -222,12 +266,83 @@ def _create_task_for_session(
     return task_id
 
 
+def _summary_phrases(cluster: list[sqlite3.Row]) -> list[str]:
+    """簇内 summary 中的较长中文短语（>=3 字、非泛词），按长度降序去重。
+
+    用于标题可读性：把「售订/单清」这类裸二元组替换为完整短语（如「销售订单清洗」）。
+    """
+    phrases: list[str] = []
+    for r in cluster:
+        for m in _KEYWORD_RE.findall(r["summary"] or ""):
+            if len(m) >= 3 and m not in GENERIC_TOPIC:
+                if m not in phrases:
+                    phrases.append(m)
+    phrases.sort(key=len, reverse=True)
+    return phrases
+
+
+def _merge_bigrams(words: list[str]) -> list[str]:
+    """合并相邻中文二元组：两词共享一个汉字则拼接，得到更长的中文词。
+
+    例：['售订', '订单', '清洗'] → ['售订单', '清洗']（售订+订单 共享「订」）。
+    无法合并的词原样保留；顺序尽量稳定。
+    """
+    cjk = [
+        w for w in words
+        if len(w) == 2 and all("\u4e00" <= ch <= "\u9fff" for ch in w)
+    ]
+    rest = [w for w in words if w not in cjk]
+    merged: list[str] = []
+    used: set[str] = set()
+    for start in cjk:
+        if start in used:
+            continue
+        chain = start
+        used.add(start)
+        changed = True
+        while changed:
+            changed = False
+            for w in cjk:
+                if w in used:
+                    continue
+                if chain[-1] == w[0]:
+                    chain += w[1]
+                    used.add(w)
+                    changed = True
+                elif chain[0] == w[1]:
+                    chain = w[0] + chain
+                    used.add(w)
+                    changed = True
+        merged.append(chain)
+    return merged + rest
+
+
 def _session_theme(intents: str, cluster: list[sqlite3.Row]) -> str:
-    """session 任务主题：意图词优先（';' 分隔取前 3 词），否则回退 _cluster_theme。"""
-    words = [w.strip() for w in (intents or "").split(";") if w.strip()]
-    if words:
-        return ";".join(words[:3])
-    return _cluster_theme(cluster)
+    """session 任务主题：意图词优先（过滤后），中文可读性优化后回退 _cluster_theme。
+
+    优先级（迭代 2 可读性优化 + P2 升级路径防御）：
+    1. 意图词（';' 分隔）——先用 clean_intent_string 做**防御过滤**：老库
+       sessions.intents 可能存迭代 2 前的旧噪声值（如 "a1-6;answer;bad;good;root;五种"），
+       清洗后再使用；只读清洗，不改 sessions 表存量值；
+    2. 若簇内 summary 含较长中文短语（>=3 字）且包含任意意图词，用短语做标题锚点，
+       避免「售订/单清」这类裸二元组（如 意图 售订/单清 + summary「销售订单清洗」
+       → 标题「销售订单清洗」）；
+    3. 否则合并相邻中文二元组（售订+订单 → 售订单）；
+    4. 意图词过滤后为空 → 回退 _cluster_theme（标签众数→summary 中文→文件名→目录），不硬凑。
+    """
+    words = clean_intent_string(intents)
+    if not words:
+        return _cluster_theme(cluster)
+
+    # 中文可读性：优先用 summary 中的完整短语替代裸二元组
+    for phrase in _summary_phrases(cluster):
+        if any(w in phrase for w in words):
+            extra = [w for w in words if w not in phrase]
+            parts = [phrase] + extra[:3]
+            return ";".join(parts)[:40]
+
+    merged = _merge_bigrams(words)
+    return ";".join(merged[:4])[:40]
 
 
 def cluster_by_session(conn: sqlite3.Connection, cfg: ClusterConfig | None = None) -> int:

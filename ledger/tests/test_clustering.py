@@ -103,3 +103,44 @@ def test_split_task_unassigns_files(conn, add_dir, add_file) -> None:
     # 拆空 → 任务删除
     taskops.split_task(conn, task_id, [f2, f3])
     assert conn.execute("SELECT COUNT(*) c FROM tasks WHERE id=?", (task_id,)).fetchone()["c"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 标题可读性（迭代 2）：泛化英文文件名不再作为标题兜底
+# ---------------------------------------------------------------------------
+
+
+def test_cluster_theme_skips_generic_english_filename(conn, add_dir, add_file) -> None:
+    """main.py / config.py 等泛化英文文件名不再作为标题（落到目录名兜底）。"""
+    d = add_dir(Path("/tmp/proj"))
+    for name in ("main.py", "config.py", "utils.py"):
+        add_file(d, name, T0, tags="", summary="Python 脚本：import argparse",
+                 path=f"/tmp/proj/{name}")
+    # 直接测 _cluster_theme：泛化英文文件名应被跳过 → 目录名兜底（proj）
+    rows = conn.execute("SELECT * FROM files WHERE dir_id=? ORDER BY mtime", (d,)).fetchall()
+    theme = clustering._cluster_theme(list(rows))
+    assert theme not in ("main", "config", "utils", "mainconfig", "configutils")
+    assert theme == "proj"
+
+
+def test_cluster_theme_prefers_summary_chinese_over_english_filename(
+    conn, add_dir, add_file
+) -> None:
+    """无标签但 summary 含中文关键词时，用中文替换英文文件名兜底。"""
+    d = add_dir(Path("/tmp/docproj"))
+    add_file(d, "report.md", T0, tags="", summary="文档：销售订单月度汇总报告")
+    add_file(d, "report_v2.md", T0 + 60, tags="", summary="文档：销售订单月度汇总报告（修订）")
+
+    created = clustering.cluster_all(conn)
+    assert created == 1
+    task = conn.execute("SELECT * FROM tasks").fetchone()
+    assert "订单" in task["title"] or "汇总" in task["title"] or "销售" in task["title"]
+
+
+def test_merge_bigrams_merges_overlapping() -> None:
+    """相邻中文二元组共享一字 → 合并为更长词（售订+订单 → 售订单）。"""
+    assert clustering._merge_bigrams(["售订", "订单", "清洗"]) == ["售订单", "清洗"]
+    # 不重叠的二元组原样保留
+    assert clustering._merge_bigrams(["售订", "单清"]) == ["售订", "单清"]
+    # 非二元组原样保留
+    assert clustering._merge_bigrams(["抖音", "清洗", "codex"]) == ["抖音", "清洗", "codex"]
